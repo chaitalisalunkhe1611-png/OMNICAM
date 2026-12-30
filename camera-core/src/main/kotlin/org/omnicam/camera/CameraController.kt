@@ -2,11 +2,14 @@ package org.omnicam.camera
 
 import android.content.ContentValues
 import android.content.Context
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.RggbChannelVector
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import androidx.camera.camera2.interop.applyCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExposureState
@@ -39,6 +42,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -101,10 +105,21 @@ data class VideoPlanConfig(
 )
 
 /**
- * Owns the CameraX preview + capture pipeline for the auto-photo screen:
+ * Result of a Pro-mode simultaneous capture (M10): [jpegBytes] is null only
+ * when the bound format was RAW-only; [rawDngBytes] is null unless the
+ * bound camera produced a DNG alongside (or instead of) the JPEG.
+ */
+data class ProCaptureResult(
+    val jpegBytes: ByteArray?,
+    val rawDngBytes: ByteArray?,
+)
+
+/**
+ * Owns the CameraX preview + capture pipeline for the camera screen:
  * lifecycle binding (by facing or by exact camera ID for physical lens
  * switching), optional OEM extension sessions and Ultra HDR output (M8),
- * video recording with FeatureGroup sessions (M9), the [SurfaceRequest]
+ * video recording with FeatureGroup sessions (M9), Pro manual controls
+ * via Camera2Interop V2 and RAW/DNG capture (M10), the [SurfaceRequest]
  * stream the Compose viewfinder renders, tap-to-focus metering, pinch
  * zoom, flash cycling, exposure compensation, torch state, and in-memory
  * JPEG capture (bytes are handed to `:storage` for the MediaStore write).
@@ -165,9 +180,10 @@ interface CameraController {
     /**
      * Binds Preview + ImageCapture for [facing] to [lifecycleOwner],
      * optionally inside an OEM [extension] session and/or with Ultra HDR
-     * output (both degrade gracefully when unsupported). Re-binding unbinds
-     * the previous camera first. Must be called from the main thread
-     * (enforced internally).
+     * output (both degrade gracefully when unsupported). [rawCapture]
+     * selects a RAW-capable output format (RAW_JPEG preferred, else RAW,
+     * else JPEG). Re-binding unbinds the previous camera first. Must be
+     * called from the main thread (enforced internally).
      * @throws IllegalStateException when no camera matches [facing]
      */
     suspend fun bind(
@@ -176,6 +192,7 @@ interface CameraController {
         targetRotation: Int,
         extension: VendorExtension = VendorExtension.NONE,
         ultraHdr: Boolean = false,
+        rawCapture: Boolean = false,
     )
 
     /**
@@ -191,6 +208,7 @@ interface CameraController {
         targetRotation: Int,
         extension: VendorExtension = VendorExtension.NONE,
         ultraHdr: Boolean = false,
+        rawCapture: Boolean = false,
     ): Boolean
 
     /**
@@ -229,6 +247,14 @@ interface CameraController {
     fun setTorchEnabled(enabled: Boolean)
 
     /**
+     * Applies Pro manual controls (M10) to the running session via
+     * Camera2Interop V2. Suspends until the repeating request carries the
+     * new keys; superseded calls are cancelled by CameraX (logged, not
+     * thrown). Never throws except [CancellationException].
+     */
+    suspend fun applyManualControls(state: ManualControlState)
+
+    /**
      * Starts recording into the gallery (`Movies/OmniCam`). Call from the
      * main thread. [isRecording] flips true on the Start event; completion
      * surfaces via [lastVideoUri] / [videoError].
@@ -249,6 +275,15 @@ interface CameraController {
      * @throws CameraCaptureException when the capture fails
      */
     suspend fun captureJpegBytes(): ByteArray
+
+    /**
+     * Pro-mode capture (M10): with a RAW_JPEG-bound camera, captures DNG +
+     * JPEG simultaneously to temp files and returns their bytes; with a
+     * RAW-only binding returns just the DNG; otherwise (plain JPEG bound)
+     * falls back to a single JPEG. Temp files are always deleted.
+     * @throws CameraCaptureException when the capture fails
+     */
+    suspend fun captureProPair(): ProCaptureResult
 
     /** Unbinds all use cases and stops control-state observation. Idempotent. */
     fun release()
@@ -318,6 +353,9 @@ class AndroidCameraController @Inject constructor(
     /** Rebuilt on every photo bind (output format / flash mode are build-time). */
     private var imageCapture: ImageCapture = buildImageCapture(ImageCapture.OUTPUT_FORMAT_JPEG)
 
+    /** Output format of the currently built [imageCapture] (drives RAW paths). */
+    private var boundOutputFormat: Int = ImageCapture.OUTPUT_FORMAT_JPEG
+
     /** Rebuilt on every video bind (quality is build-time). */
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
@@ -354,6 +392,7 @@ class AndroidCameraController @Inject constructor(
         targetRotation: Int,
         extension: VendorExtension,
         ultraHdr: Boolean,
+        rawCapture: Boolean,
     ) {
         withContext(Dispatchers.Main) {
             val provider = awaitCameraProvider()
@@ -372,7 +411,10 @@ class AndroidCameraController @Inject constructor(
             } else {
                 null
             }
-            bindLocked(provider, lifecycleOwner, selector, facing, targetRotation, extension, ultraHdr, manager)
+            bindLocked(
+                provider, lifecycleOwner, selector, facing, targetRotation,
+                extension, ultraHdr, rawCapture, manager,
+            )
         }
     }
 
@@ -383,6 +425,7 @@ class AndroidCameraController @Inject constructor(
         targetRotation: Int,
         extension: VendorExtension,
         ultraHdr: Boolean,
+        rawCapture: Boolean,
     ): Boolean = withContext(Dispatchers.Main) {
         val provider = awaitCameraProvider()
         cameraProvider = provider
@@ -400,7 +443,10 @@ class AndroidCameraController @Inject constructor(
                 null
             }
             runCatching {
-                bindLocked(provider, lifecycleOwner, selector, facing, targetRotation, extension, ultraHdr, manager)
+                bindLocked(
+                    provider, lifecycleOwner, selector, facing, targetRotation,
+                    extension, ultraHdr, rawCapture, manager,
+                )
             }.onFailure {
                 Log.w(TAG, "Binding camera id $cameraId failed; caller falls back.", it)
             }.isSuccess
@@ -507,6 +553,7 @@ class AndroidCameraController @Inject constructor(
         targetRotation: Int,
         extension: VendorExtension,
         ultraHdr: Boolean,
+        rawCapture: Boolean,
         extensionsManager: ExtensionsManager?,
     ) {
         stopObservingControls()
@@ -514,14 +561,9 @@ class AndroidCameraController @Inject constructor(
         // Photo binds never keep a stale video use case around.
         videoCapture = null
 
-        val useUltraHdr = ultraHdr && isUltraHdrSupported(provider, selector)
-        if (ultraHdr && !useUltraHdr) {
-            Log.d(TAG, "Ultra HDR requested but not supported for selector; plain JPEG.")
-        }
-        imageCapture = buildImageCapture(
-            if (useUltraHdr) ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR
-            else ImageCapture.OUTPUT_FORMAT_JPEG,
-        )
+        val outputFormat = selectOutputFormat(provider, selector, ultraHdr, rawCapture)
+        boundOutputFormat = outputFormat
+        imageCapture = buildImageCapture(outputFormat)
         preview.targetRotation = targetRotation
         imageCapture.targetRotation = targetRotation
 
@@ -566,9 +608,47 @@ class AndroidCameraController @Inject constructor(
         Log.d(
             TAG,
             "Bound camera facing=$facing rotation=$targetRotation " +
-                "extension=$boundExtension ultraHdr=$useUltraHdr",
+                "extension=$boundExtension outputFormat=$outputFormat",
         )
     }
+
+    /** Picks the ImageCapture output format for this bind (RAW > UltraHDR > JPEG). */
+    private fun selectOutputFormat(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        ultraHdr: Boolean,
+        rawCapture: Boolean,
+    ): Int {
+        if (rawCapture) {
+            if (isFormatSupported(provider, selector, ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
+                return ImageCapture.OUTPUT_FORMAT_RAW_JPEG
+            }
+            if (isFormatSupported(provider, selector, ImageCapture.OUTPUT_FORMAT_RAW)) {
+                return ImageCapture.OUTPUT_FORMAT_RAW
+            }
+            Log.d(TAG, "RAW requested but unsupported for selector; JPEG.")
+            return ImageCapture.OUTPUT_FORMAT_JPEG
+        }
+        if (ultraHdr && isFormatSupported(provider, selector, ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)) {
+            return ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR
+        }
+        if (ultraHdr) {
+            Log.d(TAG, "Ultra HDR requested but not supported for selector; plain JPEG.")
+        }
+        return ImageCapture.OUTPUT_FORMAT_JPEG
+    }
+
+    /** Whether this camera advertises an ImageCapture output format. */
+    private fun isFormatSupported(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        format: Int,
+    ): Boolean = runCatching {
+        val info = provider.getCameraInfo(selector)
+        ImageCapture.getImageCaptureCapabilities(info)
+            .supportedOutputFormats
+            .contains(format)
+    }.getOrDefault(false)
 
     private fun buildImageCapture(outputFormat: Int): ImageCapture =
         ImageCapture.Builder()
@@ -576,17 +656,6 @@ class AndroidCameraController @Inject constructor(
             .setFlashMode(flashConstant(_flashMode.value))
             .setOutputFormat(outputFormat)
             .build()
-
-    /** Whether this camera can emit JPEG_R Ultra HDR stills (CameraX 1.4+). */
-    private fun isUltraHdrSupported(
-        provider: ProcessCameraProvider,
-        selector: CameraSelector,
-    ): Boolean = runCatching {
-        val info = provider.getCameraInfo(selector)
-        ImageCapture.getImageCaptureCapabilities(info)
-            .supportedOutputFormats
-            .contains(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
-    }.getOrDefault(false)
 
     /** Process-wide ExtensionsManager (suspend getInstance, cached). */
     private suspend fun awaitExtensionsManager(
@@ -637,6 +706,55 @@ class AndroidCameraController @Inject constructor(
 
     override fun setTorchEnabled(enabled: Boolean) {
         boundCamera?.cameraControl?.enableTorch(enabled)
+    }
+
+    override suspend fun applyManualControls(state: ManualControlState) {
+        val camera = boundCamera ?: return
+        try {
+            camera.cameraControl.applyCamera2Interop {
+                if (state.exposureManual) {
+                    captureRequest[CaptureRequest.CONTROL_AE_MODE] =
+                        CaptureRequest.CONTROL_AE_MODE_OFF
+                    captureRequest[CaptureRequest.SENSOR_SENSITIVITY] = state.iso
+                    captureRequest[CaptureRequest.SENSOR_EXPOSURE_TIME] = state.shutterNs
+                } else {
+                    captureRequest[CaptureRequest.CONTROL_AE_MODE] =
+                        CaptureRequest.CONTROL_AE_MODE_ON
+                    clearCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY)
+                    clearCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME)
+                }
+                if (state.focusManual) {
+                    captureRequest[CaptureRequest.CONTROL_AF_MODE] =
+                        CaptureRequest.CONTROL_AF_MODE_OFF
+                    captureRequest[CaptureRequest.LENS_FOCUS_DISTANCE] =
+                        state.focusDistanceDiopters
+                } else {
+                    captureRequest[CaptureRequest.CONTROL_AF_MODE] =
+                        CaptureRequest.CONTROL_AF_MODE_ON
+                    clearCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE)
+                }
+                if (state.wbManual) {
+                    val gains = kelvinToCorrectionGains(state.wbKelvin)
+                    captureRequest[CaptureRequest.CONTROL_AWB_MODE] =
+                        CaptureRequest.CONTROL_AWB_MODE_OFF
+                    captureRequest[CaptureRequest.COLOR_CORRECTION_GAINS] =
+                        RggbChannelVector(gains[0], gains[1], gains[2], gains[3])
+                    captureRequest[CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE] =
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF
+                } else {
+                    captureRequest[CaptureRequest.CONTROL_AWB_MODE] =
+                        CaptureRequest.CONTROL_AWB_MODE_ON
+                    clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_GAINS)
+                    clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // Superseded updates (OperationCanceledException) are expected
+            // while dragging sliders; anything else is logged and dropped.
+            Log.d(TAG, "applyManualControls ignored: ${t.message}")
+        }
     }
 
     override fun startRecording(audioEnabled: Boolean) {
@@ -784,6 +902,89 @@ class AndroidCameraController @Inject constructor(
                 )
             }
         }
+    }
+
+    override suspend fun captureProPair(): ProCaptureResult {
+        if (!_isBound.value) {
+            throw CameraCaptureException("Camera is not bound; cannot capture.")
+        }
+        return withContext(Dispatchers.Main) {
+            when (boundOutputFormat) {
+                ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> captureFilesToPair(dual = true)
+                ImageCapture.OUTPUT_FORMAT_RAW -> ProCaptureResult(
+                    jpegBytes = null,
+                    rawDngBytes = captureFilesToPair(dual = false).rawDngBytes,
+                )
+                else -> ProCaptureResult(
+                    jpegBytes = captureJpegBytes(),
+                    rawDngBytes = null,
+                )
+            }
+        }
+    }
+
+    /**
+     * Captures via file output(s) into temp cache files and reads the bytes
+     * back. [dual]=true uses the simultaneous RAW+JPEG overload (callback
+     * fires twice; order-independent since we read both files after).
+     */
+    private suspend fun captureFilesToPair(dual: Boolean): ProCaptureResult {
+        val stamp = System.currentTimeMillis()
+        val rawFile = File(context.cacheDir, "omnicam_raw_$stamp.dng")
+        val jpegFile = File(context.cacheDir, "omnicam_jpeg_$stamp.jpg")
+        try {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                var remaining = if (dual) 2 else 1
+                val callback = object : ImageCapture.OnImageSavedCallback() {
+                    override fun onImageSaved(results: ImageCapture.OutputFileResults) {
+                        remaining -= 1
+                        if (remaining == 0 && continuation.isActive) {
+                            continuation.resume(Unit)
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(
+                                CameraCaptureException(
+                                    "Pro capture failed: ${exception.message}",
+                                    exception,
+                                ),
+                            )
+                        }
+                    }
+                }
+                val executor = ContextCompat.getMainExecutor(context)
+                if (dual) {
+                    imageCapture.takePicture(
+                        ImageCapture.OutputFileOptions.Builder(rawFile).build(),
+                        ImageCapture.OutputFileOptions.Builder(jpegFile).build(),
+                        executor,
+                        callback,
+                    )
+                } else {
+                    imageCapture.takePicture(
+                        ImageCapture.OutputFileOptions.Builder(rawFile).build(),
+                        executor,
+                        callback,
+                    )
+                }
+            }
+            return ProCaptureResult(
+                jpegBytes = if (dual) readTempBytes(jpegFile, "JPEG") else null,
+                rawDngBytes = readTempBytes(rawFile, "RAW"),
+            )
+        } finally {
+            rawFile.delete()
+            jpegFile.delete()
+        }
+    }
+
+    private fun readTempBytes(file: File, label: String): ByteArray {
+        if (!file.exists() || file.length() == 0L) {
+            throw CameraCaptureException("Pro capture produced no $label output.")
+        }
+        return file.readBytes()
     }
 
     override fun release() {

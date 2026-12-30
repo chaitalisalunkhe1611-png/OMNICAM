@@ -25,6 +25,8 @@ import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
 import org.omnicam.camera.CaptureFlashMode
+import org.omnicam.camera.ManualControlState
+import org.omnicam.camera.ProCaptureResult
 import org.omnicam.camera.CameraVideoException
 import org.omnicam.camera.VendorExtension
 import org.omnicam.camera.VideoPlanConfig
@@ -97,6 +99,11 @@ class CameraViewModelTest {
         var extensionAvailable = true
         var lastExtension: VendorExtension = VendorExtension.NONE
         var lastUltraHdr = false
+        var lastRawCapture = false
+        var lastManualState: ManualControlState? = null
+        var applyManualCount = 0
+        var proPairResult: ProCaptureResult? = null
+        var proPairFailure: Throwable? = null
         var lastVideoPlan: VideoPlanConfig? = null
         var bindForVideoCount = 0
         var videoBound = false
@@ -114,11 +121,13 @@ class CameraViewModelTest {
             targetRotation: Int,
             extension: VendorExtension,
             ultraHdr: Boolean,
+            rawCapture: Boolean,
         ) {
             bindCount += 1
             videoBound = false
             lastExtension = extension
             lastUltraHdr = ultraHdr
+            lastRawCapture = rawCapture
             if (failBind) throw IllegalStateException("no camera")
             boundFacing = facing
             activeFacing.value = facing
@@ -135,9 +144,11 @@ class CameraViewModelTest {
             targetRotation: Int,
             extension: VendorExtension,
             ultraHdr: Boolean,
+            rawCapture: Boolean,
         ): Boolean {
             lastExtension = extension
             lastUltraHdr = ultraHdr
+            lastRawCapture = rawCapture
             videoBound = false
             if (!bindByIdSucceeds) return false
             boundCameraId = cameraId
@@ -212,6 +223,17 @@ class CameraViewModelTest {
             return jpegBytes
         }
 
+        override suspend fun applyManualControls(state: ManualControlState) {
+            lastManualState = state
+            applyManualCount += 1
+        }
+
+        override suspend fun captureProPair(): ProCaptureResult {
+            proPairFailure?.let { throw it }
+            return proPairResult
+                ?: ProCaptureResult(jpegBytes = jpegBytes, rawDngBytes = byteArrayOf(9, 9, 9))
+        }
+
         override fun release() {
             released = true
             isRecording.value = false
@@ -222,11 +244,13 @@ class CameraViewModelTest {
 
     private class FakeMediaStoreWriter : MediaStoreWriter {
         var saved: JpegToSave? = null
+        val savedAll = mutableListOf<JpegToSave>()
         var saveCount = 0
         var failure: Throwable? = null
 
         override suspend fun saveJpeg(jpeg: JpegToSave): SavedPhoto {
             saveCount += 1
+            savedAll += jpeg
             failure?.let { throw it }
             saved = jpeg
             return SavedPhoto(
@@ -266,6 +290,10 @@ class CameraViewModelTest {
         supportsPreviewStab: Boolean = false,
         maxVideoResolution: String? = null,
         supportedVideoFps: List<Int> = emptyList(),
+        supportsManualSensor: Boolean = false,
+        isoRange: List<Int> = listOf(0, 0),
+        exposureRangeNs: List<Long> = listOf(0L, 0L),
+        minFocusDistanceDiopters: Double = 0.0,
     ) = CameraSensorProfile(
         id = id,
         isLogical = isLogical,
@@ -279,6 +307,10 @@ class CameraViewModelTest {
         supportsPreviewStab = supportsPreviewStab,
         maxVideoResolution = maxVideoResolution,
         supportedVideoFps = supportedVideoFps,
+        supportsManualSensor = supportsManualSensor,
+        isoRange = isoRange,
+        exposureRangeNs = exposureRangeNs,
+        minFocusDistanceDiopters = minFocusDistanceDiopters,
     )
 
     private fun profileWithTripleBackAndFront() = DeviceProfile(
@@ -830,4 +862,232 @@ class CameraViewModelTest {
         assertEquals(CameraScreenMode.PHOTO, viewModel.uiState.value.screenMode)
         assertEquals("1", controller.boundCameraId)
     }
+
+    // ---- M10 Pro mode ----
+
+    private fun proProfile() = DeviceProfile(
+        buildFingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
+        profiledAtEpochMs = 1_700_000_000_000L,
+        deviceTier = 3,
+        system = SystemInfo(
+            apiLevel = 36,
+            mediaPerformanceClass = 35,
+            totalRamMb = 12288,
+            isLowRamDevice = false,
+        ),
+        cameras = listOf(
+            camera(
+                id = "1",
+                label = LensLabel.WIDE,
+                focal = 24.0,
+                supportsRaw = true,
+                supportsManualSensor = true,
+                isoRange = listOf(50, 12800),
+                exposureRangeNs = listOf(1_000_000L, 2_000_000_000L),
+                minFocusDistanceDiopters = 10.0,
+            ),
+            camera(
+                id = "5",
+                facing = LensFacing.FRONT,
+                label = LensLabel.FRONT,
+                focal = 25.0,
+                hardwareLevel = HardwareLevel.LEGACY,
+            ),
+        ),
+    )
+
+    @Test
+    fun proAvailableFor_legacySensor_hidesPro() {
+        assertFalse(proAvailableFor(camera(id = "0", hardwareLevel = HardwareLevel.LEGACY)))
+        assertTrue(proAvailableFor(camera(id = "1", hardwareLevel = HardwareLevel.LEVEL_3)))
+        assertTrue(proAvailableFor(camera(id = "2", hardwareLevel = HardwareLevel.FULL)))
+        assertTrue(
+            proAvailableFor(
+                camera(
+                    id = "3",
+                    hardwareLevel = HardwareLevel.LEGACY,
+                    supportsManualSensor = true,
+                ),
+            ),
+        )
+        assertFalse(proAvailableFor(null))
+    }
+
+    @Test
+    fun proChipsFor_omitsUnsupportedParameters() {
+        val bare = camera(id = "1")
+        assertEquals(listOf(ProParam.EV), proChipsFor(bare, evMin = -2, evMax = 2))
+        assertTrue(proChipsFor(bare, evMin = 0, evMax = 0).isEmpty())
+
+        val full = camera(
+            id = "1",
+            supportsManualSensor = true,
+            isoRange = listOf(50, 12800),
+            exposureRangeNs = listOf(1_000_000L, 2_000_000_000L),
+            minFocusDistanceDiopters = 5.0,
+        )
+        assertEquals(
+            listOf(ProParam.ISO, ProParam.SHUTTER, ProParam.EV, ProParam.FOCUS, ProParam.WB),
+            proChipsFor(full, evMin = -4, evMax = 4),
+        )
+    }
+
+    @Test
+    fun shutterHelpers_roundTripAndLabel() {
+        assertEquals("1/125", shutterLabelForNs(8_000_000L))
+        assertEquals("2s", shutterLabelForNs(2_000_000_000L))
+        assertEquals("1/2", shutterLabelForNs(500_000_000L))
+        val minNs = 1_000_000L
+        val maxNs = 2_000_000_000L
+        for (fraction in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
+            val ns = shutterNsForFraction(fraction, minNs, maxNs)
+            val back = shutterFractionForNs(ns, minNs, maxNs)
+            assertTrue("fraction $fraction round-tripped to $back", abs(back - fraction) < 0.01f)
+        }
+    }
+
+    @Test
+    fun proMode_fullSensor_exposesChipsRangesAndRaw() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(repository = FakeRepository(proProfile()))
+        controller.exposureRange.value = -4..4
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state.proAvailable)
+        assertTrue(state.proRawAvailable)
+        assertEquals(
+            listOf(ProParam.ISO, ProParam.SHUTTER, ProParam.EV, ProParam.FOCUS, ProParam.WB),
+            state.proChips,
+        )
+        assertEquals(50..12800, state.proIsoRange)
+        assertEquals(1_000_000L..2_000_000_000L, state.proShutterRangeNs)
+        assertEquals(10.0f, state.proMinFocusDistance)
+    }
+
+    @Test
+    fun setManualIso_pinsExposureAndAppliesToController() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(repository = FakeRepository(proProfile()))
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+
+        viewModel.selectMode(CameraScreenMode.PRO, owner, targetRotation = 0)
+        advanceUntilIdle()
+        viewModel.setManualIso(400)
+        advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.manualExposure)
+        assertEquals(400, viewModel.uiState.value.manualIso)
+        val applied = controller.lastManualState
+        assertNotNull(applied)
+        assertTrue(applied!!.exposureManual)
+        assertEquals(400, applied.iso)
+    }
+
+    @Test
+    fun resetProParam_releasesManualExposure() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(repository = FakeRepository(proProfile()))
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+
+        viewModel.selectMode(CameraScreenMode.PRO, owner, targetRotation = 0)
+        advanceUntilIdle()
+        viewModel.setManualShutter(16_000_000L)
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.manualExposure)
+
+        viewModel.resetProParam(ProParam.ISO)
+        advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.manualExposure)
+        assertFalse(controller.lastManualState!!.exposureManual)
+    }
+
+    @Test
+    fun setProRawEnabled_rebindsWithRawCapture() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(repository = FakeRepository(proProfile()))
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+
+        viewModel.selectMode(CameraScreenMode.PRO, owner, targetRotation = 0)
+        advanceUntilIdle()
+        assertFalse(controller.lastRawCapture)
+
+        viewModel.setProRawEnabled(true, owner, targetRotation = 0)
+        advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.proRawEnabled)
+        assertTrue(controller.lastRawCapture)
+    }
+
+    @Test
+    fun proCapture_rawPlusJpeg_savesBothFiles() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, writer) = viewModel(repository = FakeRepository(proProfile()))
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+        viewModel.selectMode(CameraScreenMode.PRO, owner, targetRotation = 0)
+        advanceUntilIdle()
+        viewModel.setProRawEnabled(true, owner, targetRotation = 0)
+        advanceUntilIdle()
+
+        controller.proPairResult = ProCaptureResult(
+            jpegBytes = byteArrayOf(1, 1),
+            rawDngBytes = byteArrayOf(2, 2),
+        )
+        viewModel.takePhoto()
+        advanceUntilIdle()
+
+        assertEquals(2, writer.saveCount)
+        assertEquals("image/dng", writer.savedAll[0].mimeType)
+        assertEquals("dng", writer.savedAll[0].fileExtension)
+        assertEquals("image/jpeg", writer.savedAll[1].mimeType)
+        assertEquals("RAW + JPEG saved to gallery", viewModel.uiState.value.noticeMessage)
+        assertFalse(viewModel.uiState.value.isCapturing)
+    }
+
+    @Test
+    fun proCapture_rawOnly_savesSingleDng() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, writer) = viewModel(repository = FakeRepository(proProfile()))
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+        viewModel.selectMode(CameraScreenMode.PRO, owner, targetRotation = 0)
+        advanceUntilIdle()
+        viewModel.setProRawEnabled(true, owner, targetRotation = 0)
+        advanceUntilIdle()
+
+        controller.proPairResult = ProCaptureResult(
+            jpegBytes = null,
+            rawDngBytes = byteArrayOf(2, 2),
+        )
+        viewModel.takePhoto()
+        advanceUntilIdle()
+
+        assertEquals(1, writer.saveCount)
+        assertEquals("image/dng", writer.savedAll[0].mimeType)
+        assertEquals("RAW saved to gallery", viewModel.uiState.value.noticeMessage)
+    }
+
+    @Test
+    fun flipToLegacyFrontCamera_leavesProModeAndResetsControls() =
+        runTest(testDispatcher.scheduler) {
+            val (viewModel, controller, _) = viewModel(repository = FakeRepository(proProfile()))
+            val owner = FakeLifecycleOwner()
+            advanceUntilIdle()
+
+            viewModel.selectMode(CameraScreenMode.PRO, owner, targetRotation = 0)
+            advanceUntilIdle()
+            viewModel.setManualWb(3200)
+            advanceUntilIdle()
+            assertTrue(controller.lastManualState!!.wbManual)
+
+            viewModel.flipCamera(owner, targetRotation = 0)
+            advanceUntilIdle()
+
+            assertEquals(CameraScreenMode.PHOTO, viewModel.uiState.value.screenMode)
+            assertFalse(viewModel.uiState.value.proAvailable)
+            val applied = controller.lastManualState
+            assertNotNull(applied)
+            assertFalse(applied!!.wbManual)
+            assertFalse(applied.exposureManual)
+            assertFalse(applied.focusManual)
+        }
 }

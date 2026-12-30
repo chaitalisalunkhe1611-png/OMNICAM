@@ -58,11 +58,13 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Auto-photo screen (DESIGN.md section 6): full-bleed [CameraXViewfinder]
+ * Camera screen (DESIGN.md section 6): full-bleed [CameraXViewfinder]
  * with tap-to-focus and pinch-to-zoom (own gesture detectors over the
- * surface), a flash-cycle pill (top-left), exposure-compensation slider,
- * profile-driven lens pills above the shutter deck, and a shutter button
- * that captures a JPEG into the gallery.
+ * surface), a flash-cycle pill (top-left), chip-style mode strip
+ * (VIDEO | PHOTO | PRO — PRO auto-hidden on LEGACY sensors), profile-driven
+ * lens pills above the shutter deck, a record/shutter button, and — in
+ * PRO — the manual parameter bar (ISO/SHUTTER/EV/FOCUS/WB chips + dial)
+ * with a RAW toggle for single-shot DNG capture.
  */
 @Composable
 fun CameraScreen(
@@ -221,6 +223,8 @@ fun CameraScreen(
             val pillText = when {
                 uiState.screenMode == CameraScreenMode.VIDEO ->
                     if (isRecording) formatRecordingTime(recordingDurationMs) else "VIDEO"
+                uiState.screenMode == CameraScreenMode.PRO ->
+                    if (uiState.proRawEnabled) "PRO · RAW" else "PRO"
                 uiState.activePlan != null || uiState.extensionOverride != null ->
                     planStatusText(uiState.activePlan, uiState.extensionOverride, activeExtension)
                 else -> null
@@ -246,7 +250,7 @@ fun CameraScreen(
             }
         }
 
-        // Bottom stack: status, EV slider, zoom-fallback caption, lens pills, controls.
+        // Bottom stack: status, EV groundwork/Pro bar, zoom caption, lens pills, controls.
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -282,9 +286,12 @@ fun CameraScreen(
                 )
             }
 
-            // Exposure-compensation groundwork (full Pro sliders are M10):
-            // shown only when the bound camera exposes a non-degenerate range.
-            if (request != null && exposureRange.first < exposureRange.last) {
+            // Exposure compensation groundwork (PHOTO/VIDEO): shown only
+            // when the bound camera exposes a non-degenerate range. In PRO
+            // the EV lives in the parameter dial below.
+            if (request != null && exposureRange.first < exposureRange.last &&
+                uiState.screenMode != CameraScreenMode.PRO
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -300,12 +307,57 @@ fun CameraScreen(
                         onValueChange = { viewModel.setExposureIndex(it.roundToInt()) },
                         valueRange = exposureRange.first.toFloat()..exposureRange.last.toFloat(),
                         steps = (exposureRange.last - exposureRange.first - 1).coerceAtLeast(0),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = Color.White,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.4f),
-                        ),
+                        colors = proSliderColors(),
                         modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Pro parameter bar + dial (DESIGN.md §6 Pro Mode): chips for
+            // the parameters this camera supports; tapping a chip opens its
+            // dial, tapping again closes it. Unsupported parameters are
+            // omitted entirely (VM-side capability gating).
+            if (uiState.screenMode == CameraScreenMode.PRO && uiState.proChips.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    uiState.proChips.forEach { param ->
+                        val selected = uiState.selectedProParam == param
+                        val manual = isManual(uiState, param)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50.dp))
+                                .background(
+                                    when {
+                                        selected -> Color.White
+                                        manual -> Color.White.copy(alpha = 0.45f)
+                                        else -> Color.White.copy(alpha = 0.25f)
+                                    },
+                                )
+                                .clickable { viewModel.selectProParam(param) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = chipLabelFor(uiState, param),
+                                color = if (selected) Color.Black else Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (manual) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+                val selectedParam = uiState.selectedProParam
+                if (selectedParam != null && selectedParam in uiState.proChips) {
+                    ProDial(
+                        uiState = uiState,
+                        param = selectedParam,
+                        exposureIndex = exposureIndex,
+                        exposureRange = exposureRange,
+                        exposureStep = exposureStep,
+                        onIso = { viewModel.setManualIso(it) },
+                        onShutter = { viewModel.setManualShutter(it) },
+                        onEv = { viewModel.setExposureIndex(it) },
+                        onFocus = { viewModel.setManualFocus(it) },
+                        onWb = { viewModel.setManualWb(it) },
+                        onAuto = { viewModel.resetProParam(selectedParam) },
                     )
                 }
             }
@@ -321,7 +373,7 @@ fun CameraScreen(
                 )
             }
 
-            if (uiState.screenMode == CameraScreenMode.PHOTO && uiState.lensOptions.size > 1) {
+            if (uiState.screenMode != CameraScreenMode.VIDEO && uiState.lensOptions.size > 1) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     uiState.lensOptions.forEach { option ->
                         val selected = activeLens?.cameraId == option.cameraId
@@ -351,8 +403,13 @@ fun CameraScreen(
                 }
             }
 
-            // Mode strip (VIDEO | PHOTO; the PRO tab lands with M10).
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Mode strip (VIDEO | PHOTO | PRO). PRO is auto-hidden on
+            // LEGACY sensors (VM capability gate); RAW toggle sits beside
+            // the strip in PRO on RAW-capable cameras.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 ModeTab(
                     label = "VIDEO",
                     selected = uiState.screenMode == CameraScreenMode.VIDEO,
@@ -365,6 +422,43 @@ fun CameraScreen(
                     selected = uiState.screenMode == CameraScreenMode.PHOTO,
                 ) {
                     viewModel.selectMode(CameraScreenMode.PHOTO, lifecycleOwner, currentRotation())
+                }
+                if (uiState.proAvailable) {
+                    ModeTab(
+                        label = "PRO",
+                        selected = uiState.screenMode == CameraScreenMode.PRO,
+                    ) {
+                        viewModel.selectMode(CameraScreenMode.PRO, lifecycleOwner, currentRotation())
+                    }
+                }
+                if (uiState.screenMode == CameraScreenMode.PRO && uiState.proRawAvailable) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50.dp))
+                            .background(
+                                if (uiState.proRawEnabled) Color.White
+                                else Color.White.copy(alpha = 0.25f),
+                            )
+                            .clickable(enabled = !uiState.isBinding) {
+                                viewModel.setProRawEnabled(
+                                    !uiState.proRawEnabled,
+                                    lifecycleOwner,
+                                    currentRotation(),
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "RAW",
+                            color = if (uiState.proRawEnabled) Color.Black else Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (uiState.proRawEnabled) {
+                                FontWeight.Bold
+                            } else {
+                                FontWeight.Normal
+                            },
+                        )
+                    }
                 }
             }
 
@@ -427,7 +521,7 @@ fun CameraScreen(
     }
 }
 
-/** Mode-strip tab (VIDEO/PHOTO); selected tab is white + bold. */
+/** Mode-strip tab (VIDEO/PHOTO/PRO); selected tab is white + bold. */
 @Composable
 private fun ModeTab(label: String, selected: Boolean, onClick: () -> Unit) {
     Text(
@@ -440,6 +534,152 @@ private fun ModeTab(label: String, selected: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
 }
+
+/**
+ * Dial panel for the selected Pro parameter: value readout, slider, and
+ * an AUTO reset pill (DESIGN.md section 6 parameter bar).
+ */
+@Composable
+private fun ProDial(
+    uiState: CameraUiState,
+    param: ProParam,
+    exposureIndex: Int,
+    exposureRange: IntRange,
+    exposureStep: Float,
+    onIso: (Int) -> Unit,
+    onShutter: (Long) -> Unit,
+    onEv: (Int) -> Unit,
+    onFocus: (Float) -> Unit,
+    onWb: (Int) -> Unit,
+    onAuto: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = dialValueLabelFor(uiState, param, exposureIndex, exposureStep),
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        when (param) {
+            ProParam.ISO -> {
+                val range = uiState.proIsoRange ?: DEFAULT_ISO_RANGE
+                Slider(
+                    value = uiState.manualIso.toFloat(),
+                    onValueChange = { onIso(it.roundToInt()) },
+                    valueRange = range.first.toFloat()..range.last.toFloat(),
+                    colors = proSliderColors(),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            ProParam.SHUTTER -> {
+                val range = uiState.proShutterRangeNs ?: DEFAULT_SHUTTER_RANGE_NS
+                Slider(
+                    value = shutterFractionForNs(uiState.manualShutterNs, range.first, range.last),
+                    onValueChange = { onShutter(shutterNsForFraction(it, range.first, range.last)) },
+                    valueRange = 0f..1f,
+                    colors = proSliderColors(),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            ProParam.EV -> {
+                Slider(
+                    value = exposureIndex.toFloat(),
+                    onValueChange = { onEv(it.roundToInt()) },
+                    valueRange = exposureRange.first.toFloat()..exposureRange.last.toFloat(),
+                    steps = (exposureRange.last - exposureRange.first - 1).coerceAtLeast(0),
+                    colors = proSliderColors(),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            ProParam.FOCUS -> {
+                val max = uiState.proMinFocusDistance
+                if (max > 0f) {
+                    Slider(
+                        value = uiState.manualFocusDistance,
+                        onValueChange = { onFocus(it) },
+                        valueRange = 0f..max,
+                        colors = proSliderColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Box(modifier = Modifier.weight(1f))
+                }
+            }
+            ProParam.WB -> {
+                Slider(
+                    value = uiState.manualWbKelvin.toFloat(),
+                    onValueChange = { onWb(((it / 100f).roundToInt() * 100).coerceIn(2_500, 8_000)) },
+                    valueRange = 2_500f..8_000f,
+                    colors = proSliderColors(),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50.dp))
+                .background(Color.White.copy(alpha = 0.25f))
+                .clickable { onAuto() }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = "AUTO",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
+    }
+}
+
+private fun isManual(state: CameraUiState, param: ProParam): Boolean = when (param) {
+    ProParam.ISO, ProParam.SHUTTER -> state.manualExposure
+    ProParam.EV -> state.exposureIndex != 0
+    ProParam.FOCUS -> state.manualFocus
+    ProParam.WB -> state.manualWb
+}
+
+private fun chipLabelFor(
+    state: CameraUiState,
+    param: ProParam,
+    exposureIndex: Int,
+    exposureStep: Float,
+): String = when (param) {
+    ProParam.ISO -> if (state.manualExposure) "ISO ${state.manualIso}" else "ISO AUTO"
+    ProParam.SHUTTER ->
+        if (state.manualExposure) shutterLabelForNs(state.manualShutterNs) else "SHUTTER AUTO"
+    ProParam.EV -> "EV " + formatEv(exposureIndex * exposureStep)
+    ProParam.FOCUS ->
+        if (state.manualFocus) "FOCUS ${focusLabelFor(state.manualFocusDistance)}" else "FOCUS AUTO"
+    ProParam.WB -> if (state.manualWb) "WB ${state.manualWbKelvin}K" else "WB AUTO"
+}
+
+private fun dialValueLabelFor(
+    state: CameraUiState,
+    param: ProParam,
+    exposureIndex: Int,
+    exposureStep: Float,
+): String = when (param) {
+    ProParam.ISO -> "ISO ${state.manualIso}"
+    ProParam.SHUTTER -> shutterLabelForNs(state.manualShutterNs)
+    ProParam.EV -> "EV " + formatEv(exposureIndex * exposureStep)
+    ProParam.FOCUS -> focusLabelFor(state.manualFocusDistance)
+    ProParam.WB -> "${state.manualWbKelvin}K"
+}
+
+/** Focus distance label: diopters 0 = infinity. */
+private fun focusLabelFor(diopters: Float): String =
+    if (diopters <= 0f) "∞" else String.format(Locale.US, "%.1fm", 1.0 / diopters)
+
+@Composable
+private fun proSliderColors() = SliderDefaults.colors(
+    thumbColor = Color.White,
+    activeTrackColor = Color.White,
+    inactiveTrackColor = Color.White.copy(alpha = 0.4f),
+)
 
 /** Formats a recording duration as `m:ss`. */
 private fun formatRecordingTime(durationMs: Long): String {
@@ -470,3 +710,5 @@ private fun formatEv(ev: Float): String =
 
 private val FOCUS_RING_SIZE = 72.dp
 private const val FOCUS_RING_VISIBLE_MS = 1_200L
+private val DEFAULT_ISO_RANGE = 100..12800
+private val DEFAULT_SHUTTER_RANGE_NS = 1_000_000L..2_000_000_000L

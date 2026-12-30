@@ -664,7 +664,81 @@ to Gallery, and plays back with A/V sync."*
 - No compile check possible in this sandbox (no JDK/Android SDK) — first
   Android Studio sync is the real build verification.
 
+## M10 — Pro Mode (`Camera2Interop V2`) ✅
+
+Manual ISO/shutter/focus/WB + EV, RAW toggle with single-shot DNG,
+auto-hidden on `LEGACY` sensors. Built on the stabilized CameraX 1.7
+Camera2Interop V2 API — **not** the deprecated V1 (`Camera2CameraControl`,
+`CaptureRequestOptions`, `Extender`).
+
+- **`:camera-core` `ManualControls`**: `ManualControlState` domain type
+  (exposureManual+iso+shutterNs, focusManual+diopters, wbManual+kelvin) and
+  `kelvinToCorrectionGains()` — Tanner Helland illuminant approximation,
+  inverted and green-normalized, clamped to a HAL-safe gain range.
+- **`:camera-core` `CameraController`**: `applyManualControls()` pushes
+  keys through the suspend `CameraControl.applyCamera2Interop { }` DSL
+  (AE off + SENSOR_SENSITIVITY/EXPOSURE_TIME, AF off + LENS_FOCUS_DISTANCE,
+  AWB off + COLOR_CORRECTION_GAINS/ABERRATION_MODE_OFF; AUTO clears each
+  key). `bind`/`bindToCameraId` gained `rawCapture`: format selection
+  prefers `OUTPUT_FORMAT_RAW_JPEG`, then `OUTPUT_FORMAT_RAW`, else JPEG,
+  gated by `getImageCaptureCapabilities(...).supportedOutputFormats`.
+  `captureProPair()` uses the simultaneous RAW+JPEG two-file `takePicture`
+  overload (callback ×2, order-independent) into temp cache files, or a
+  single RAW file / JPEG fallback by bound format. New dep:
+  `camera-camera2-interop` (same `camerax` version ref).
+- **`:settings-engine` (unchanged, consumed)**: `PRO_PHOTO` already
+  excludes burst and yields `RAW_PLUS_JPEG` when the camera supports RAW.
+- **`:storage`**: `JpegToSave` gained `mimeType`/`fileExtension` (defaults
+  = JPEG); non-JPEG payloads (DNG) skip the EXIF rewrite verbatim like
+  Ultra HDR; filenames take the extension (`omnicam_IMG_….dng`).
+- **`:ui` `CameraViewModel`**: `CameraScreenMode.PRO`, `ProParam` chips,
+  capability gate `proAvailableFor` (LEVEL_3/FULL/EXTERNAL or
+  `supportsManualSensor` — LEGACY hidden) and `proChipsFor` (per-parameter
+  ranges from the profile; unsupported params omitted). Sliders pin manual
+  state and push `applyManualControls`; AUTO resets per dial; leaving PRO
+  (mode switch, or flip to a LEGACY-only lens) clears all keys. RAW toggle
+  rebinds with `rawCapture`; shot saves DNG (+ JPEG sibling) with
+  "RAW (+JPEG) saved to gallery" notice.
+- **`:ui` `CameraScreen`**: PRO tab in the mode strip (rendered only when
+  `proAvailable`), parameter chip bar + dial panel (value readout, slider,
+  AUTO pill), RAW toggle pill beside the strip, `PRO · RAW` center pill.
+  Log-scale shutter slider (fraction ↔ ns helpers, `1/125`-style labels).
+- **Tests**: +16 — `:camera-core` 5 (Kelvin→gains: warm/cool direction,
+  daylight near-neutral, monotonic blue gain, input clamping),
+  `:ui` +10 (capability gate/chips, shutter helpers, chip/range exposure,
+  ISO pin + apply, AUTO release, RAW rebind, RAW+JPEG and RAW-only saves,
+  flip-to-LEGACY leaves PRO + resets keys), `:storage` +1 (`.dng` naming).
+  Suites: `:ui` 62, `:camera-core` 5, `:storage` 9, others unchanged.
+
+### Verify on device (Android Studio)
+
+1. Sync + build `fossDebug`, real phone with a FULL/LEVEL_3 camera
+   (Pixel/Samsung flagship class). HOME → Open Camera → **PRO** tab.
+2. Open each dial: ISO↑ / shutter↓ should visibly brighten/darken the
+   viewfinder; focus slider near→far shifts focus; WB 3200K warms, 8000K
+   cools the preview. AUTO pills return each parameter to auto.
+3. Enable **RAW**, shoot: gallery gains both a `.dng` (open it in
+   RawTherapee/Lightroom — should read as a valid DNG) and a JPEG.
+4. Flip to a LEGACY front camera if available: PRO tab disappears.
+5. `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M10
+
+- WB gains come from the Helland approximation, not per-device calibration
+  (Camera2Interop exposes no calibration data) — expect "close, not exact".
+- EV dial in manual exposure is a no-op at the HAL (`CONTROL_AE_MODE_OFF`
+  ignores compensation); it still works in PRO while AE is automatic.
+- Tap-to-focus while focus is pinned may fight the interop override;
+  device-test groundwork, revisit if it misbehaves.
+- RAW+JPEG simultaneous capture relies on CameraX 1.5+ DNG support
+  (`OUTPUT_FORMAT_RAW_JPEG`); on cameras without it the toggle degrades to
+  RAW-only or plain JPEG silently (logcat `OmniCamCamera`).
+- No compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification (esp. the V2 interop
+  DSL and `getImageCaptureCapabilities` signatures).
+
 ### Next
 
-M10 — Pro Mode (`Camera2Interop V2`): manual ISO/shutter/focus/WB sliders +
-EV, RAW toggle with single-shot DNG, auto-hidden on `LEGACY` sensors.
+M11 — Thermal/Memory Governor & Error Recovery: ADPF
+`getThermalHeadroom()` (10 s poll), Android 17 `MemoryLimiter` check,
+10 s capture watchdog.

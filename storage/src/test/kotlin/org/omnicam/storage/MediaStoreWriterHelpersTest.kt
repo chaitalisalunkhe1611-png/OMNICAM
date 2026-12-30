@@ -40,6 +40,13 @@ class MediaStoreWriterHelpersTest {
     }
 
     @Test
+    fun displayNameFor_dngExtension_usesDngSuffix() {
+        val name = displayNameFor(1_700_000_000_000L, extension = "dng")
+        assertTrue(name.startsWith("omnicam_IMG_"))
+        assertTrue(name.endsWith(".dng"))
+    }
+
+    @Test
     fun formatExifDateTime_usesExifPattern() {
         val formatted = formatExifDateTime(1_700_000_000_000L)
         // yyyy:MM:dd HH:mm:ss

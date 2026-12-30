@@ -28,6 +28,10 @@ class JpegToSave(
     val isFrontCamera: Boolean,
     /** Ultra HDR (JPEG_R) bytes must be written verbatim: EXIF rewrites can drop the gainmap. */
     val isUltraHdr: Boolean = false,
+    /** MIME type for the gallery row (`image/jpeg`, `image/dng` for Pro RAW). */
+    val mimeType: String = "image/jpeg",
+    /** File extension matching [mimeType] (`jpg`, `dng`). */
+    val fileExtension: String = "jpg",
     /** 1-based index within a burst; null for single captures. */
     val burstIndex: Int? = null,
 )
@@ -72,8 +76,8 @@ class AndroidMediaStoreWriter @Inject constructor(
     private fun saveModern(jpeg: JpegToSave): SavedPhoto {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, displayNameFor(jpeg.capturedAtEpochMs, jpeg.burstIndex))
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayNameFor(jpeg.capturedAtEpochMs, jpeg.burstIndex, jpeg.fileExtension))
+            put(MediaStore.Images.Media.MIME_TYPE, jpeg.mimeType)
             put(
                 MediaStore.Images.Media.RELATIVE_PATH,
                 Environment.DIRECTORY_PICTURES + "/OmniCam",
@@ -114,14 +118,14 @@ class AndroidMediaStoreWriter @Inject constructor(
         val directory = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             ?: throw StorageWriteException("No external pictures directory available")
         directory.mkdirs()
-        val file = File(directory, displayNameFor(jpeg.capturedAtEpochMs, jpeg.burstIndex))
+        val file = File(directory, displayNameFor(jpeg.capturedAtEpochMs, jpeg.burstIndex, jpeg.fileExtension))
         file.writeBytes(jpeg.bytes)
         applyExifToFile(file, jpeg)
 
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DATA, file.absolutePath)
             put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.MIME_TYPE, jpeg.mimeType)
         }
         val uri = context.contentResolver
             .insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
@@ -143,7 +147,7 @@ class AndroidMediaStoreWriter @Inject constructor(
     }
 
     private fun applyExifToFd(fileDescriptor: java.io.FileDescriptor, jpeg: JpegToSave) {
-        if (jpeg.isUltraHdr) {
+        if (jpeg.isUltraHdr || jpeg.mimeType != "image/jpeg") {
             Log.d(TAG, "Ultra HDR capture: writing bytes verbatim (gainmap preserved).")
             return
         }
@@ -157,7 +161,7 @@ class AndroidMediaStoreWriter @Inject constructor(
     }
 
     private fun applyExifToFile(file: File, jpeg: JpegToSave) {
-        if (jpeg.isUltraHdr) {
+        if (jpeg.isUltraHdr || jpeg.mimeType != "image/jpeg") {
             Log.d(TAG, "Ultra HDR capture: writing bytes verbatim (gainmap preserved).")
             return
         }
@@ -220,10 +224,14 @@ internal fun orientationTagForDegrees(degrees: Int): Int {
     }
 }
 
-internal fun displayNameFor(epochMs: Long, burstIndex: Int? = null): String {
+internal fun displayNameFor(
+    epochMs: Long,
+    burstIndex: Int? = null,
+    extension: String = "jpg",
+): String {
     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(epochMs))
     val burstSuffix = burstIndex?.let { "_burst" + it.toString().padStart(2, '0') } ?: ""
-    return "omnicam_IMG_$stamp$burstSuffix.jpg"
+    return "omnicam_IMG_$stamp$burstSuffix.$extension"
 }
 
 internal fun formatExifDateTime(epochMs: Long): String =
