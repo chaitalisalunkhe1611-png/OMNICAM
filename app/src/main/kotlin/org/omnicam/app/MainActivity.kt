@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import dagger.hilt.android.AndroidEntryPoint
+import org.omnicam.ui.camera.CameraViewModel
 import org.omnicam.ui.skeleton.OmniCamRoot
 import org.omnicam.ui.skeleton.SkeletonViewModel
 import org.omnicam.ui.theme.OmniCamTheme
@@ -27,6 +28,7 @@ class MainActivity : ComponentActivity() {
         // The activity's Hilt factory knows @HiltViewModel classes, so this is
         // the same instance across rotation and process recreation handled by AndroidX.
         val skeletonViewModel = ViewModelProvider(this)[SkeletonViewModel::class.java]
+        val cameraViewModel = ViewModelProvider(this)[CameraViewModel::class.java]
 
         setContent {
             val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -47,6 +49,7 @@ class MainActivity : ComponentActivity() {
             OmniCamTheme {
                 OmniCamRoot(
                     viewModel = skeletonViewModel,
+                    cameraViewModel = cameraViewModel,
                     onRequestCameraPermission = {
                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                     },

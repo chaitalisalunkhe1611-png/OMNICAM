@@ -46,6 +46,7 @@ import org.omnicam.ui.theme.OmniCamTheme
 fun SkeletonScreen(
     uiState: SkeletonUiState,
     onRequestCameraPermission: () -> Unit,
+    onOpenCamera: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onRebenchmark: () -> Unit,
     modifier: Modifier = Modifier,
@@ -76,7 +77,7 @@ fun SkeletonScreen(
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                text = "Milestones 1–2 · Skeleton & Hardware Profiler",
+                text = "M1–M6 · Profiler, Diagnostics & Camera",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -186,6 +187,39 @@ fun SkeletonScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
+                        text = "Camera",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = "Live viewfinder with tap-to-focus, pinch-to-zoom and tap-direct auto capture into the gallery.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onOpenCamera,
+                        enabled = uiState.cameraPermissionGranted,
+                    ) {
+                        Text("Open Camera")
+                    }
+                    if (!uiState.cameraPermissionGranted) {
+                        Text(
+                            text = "Grant camera access above to enable capture.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
                         text = "Diagnostics",
                         style = MaterialTheme.typography.titleMedium,
                     )
@@ -221,7 +255,7 @@ fun SkeletonScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "Camera capture, profiling and settings decisions arrive in M2–M12.",
+                        text = "Settings-engine decisions, RAW/Ultra HDR and the processing pipeline arrive in M7+.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -415,6 +449,7 @@ private fun SkeletonScreenPreview() {
                 ),
             ),
             onRequestCameraPermission = {},
+            onOpenCamera = {},
             onOpenDiagnostics = {},
             onRebenchmark = {},
         )

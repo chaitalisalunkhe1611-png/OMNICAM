@@ -116,6 +116,22 @@ class SkeletonViewModel @Inject constructor(
         _uiState.update { it.copy(screen = AppScreen.HOME) }
     }
 
+    /** HOME -> CAMERA (M6 auto-photo screen). */
+    fun openCamera() {
+        _uiState.update { it.copy(screen = AppScreen.CAMERA) }
+    }
+
+    /** CAMERA -> HOME. */
+    fun closeCamera() {
+        _uiState.update { state ->
+            if (state.screen == AppScreen.CAMERA) {
+                state.copy(screen = AppScreen.HOME)
+            } else {
+                state
+            }
+        }
+    }
+
     /** "Re-Benchmark Device": replays the scanning flow with a forced refresh. */
     fun requestRebenchmark() {
         _uiState.update {

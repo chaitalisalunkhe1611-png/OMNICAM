@@ -5,6 +5,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.omnicam.ui.camera.CameraScreen
+import org.omnicam.ui.camera.CameraViewModel
 import org.omnicam.ui.diagnostics.DiagnosticsScreen
 import org.omnicam.ui.scanning.ScanningScreen
 
@@ -17,6 +19,7 @@ import org.omnicam.ui.scanning.ScanningScreen
 @Composable
 fun OmniCamRoot(
     viewModel: SkeletonViewModel,
+    cameraViewModel: CameraViewModel,
     onRequestCameraPermission: () -> Unit,
     onExportProfileJson: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -39,8 +42,14 @@ fun OmniCamRoot(
         AppScreen.HOME -> SkeletonScreen(
             uiState = uiState,
             onRequestCameraPermission = onRequestCameraPermission,
+            onOpenCamera = viewModel::openCamera,
             onOpenDiagnostics = viewModel::openDiagnostics,
             onRebenchmark = viewModel::requestRebenchmark,
+            modifier = modifier,
+        )
+        AppScreen.CAMERA -> CameraScreen(
+            viewModel = cameraViewModel,
+            onBack = viewModel::closeCamera,
             modifier = modifier,
         )
         AppScreen.DIAGNOSTICS -> DiagnosticsScreen(

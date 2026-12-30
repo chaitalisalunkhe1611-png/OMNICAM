@@ -10,6 +10,7 @@ enum class AppScreen {
     SCANNING,
     HOME,
     DIAGNOSTICS,
+    CAMERA,
 }
 
 data class SkeletonUiState(

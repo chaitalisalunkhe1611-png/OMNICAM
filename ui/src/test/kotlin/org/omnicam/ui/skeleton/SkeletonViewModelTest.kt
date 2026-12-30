@@ -274,4 +274,28 @@ class SkeletonViewModelTest {
             cancelAndIgnoreRemainingEvents()
         }
     }
+
+    @Test
+    fun `open camera moves home to camera`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel()
+        advanceUntilIdle()
+        assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
+
+        viewModel.openCamera()
+        assertEquals(AppScreen.CAMERA, viewModel.uiState.value.screen)
+    }
+
+    @Test
+    fun `close camera returns to home only from camera`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel()
+        advanceUntilIdle()
+
+        // No-op while on HOME.
+        viewModel.closeCamera()
+        assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
+
+        viewModel.openCamera()
+        viewModel.closeCamera()
+        assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
+    }
 }

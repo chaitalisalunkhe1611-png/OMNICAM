@@ -1,0 +1,42 @@
+package org.omnicam.storage
+
+import androidx.exifinterface.media.ExifInterface
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MediaStoreWriterHelpersTest {
+
+    @Test
+    fun orientationTagForDegrees_mapsQuarterTurns() {
+        assertEquals(ExifInterface.ORIENTATION_NORMAL, orientationTagForDegrees(0))
+        assertEquals(ExifInterface.ORIENTATION_ROTATE_90, orientationTagForDegrees(90))
+        assertEquals(ExifInterface.ORIENTATION_ROTATE_180, orientationTagForDegrees(180))
+        assertEquals(ExifInterface.ORIENTATION_ROTATE_270, orientationTagForDegrees(270))
+    }
+
+    @Test
+    fun orientationTagForDegrees_normalizesOutOfRangeValues() {
+        assertEquals(ExifInterface.ORIENTATION_NORMAL, orientationTagForDegrees(360))
+        assertEquals(ExifInterface.ORIENTATION_NORMAL, orientationTagForDegrees(45))
+        assertEquals(ExifInterface.ORIENTATION_ROTATE_270, orientationTagForDegrees(-90))
+        assertEquals(ExifInterface.ORIENTATION_ROTATE_90, orientationTagForDegrees(450))
+    }
+
+    @Test
+    fun displayNameFor_usesOmnicamPrefixAndJpegExtension() {
+        val name = displayNameFor(1_700_000_000_000L)
+        assertTrue(name.startsWith("omnicam_IMG_"))
+        assertTrue(name.endsWith(".jpg"))
+    }
+
+    @Test
+    fun formatExifDateTime_usesExifPattern() {
+        val formatted = formatExifDateTime(1_700_000_000_000L)
+        // yyyy:MM:dd HH:mm:ss
+        assertEquals(19, formatted.length)
+        assertEquals(':', formatted[4])
+        assertEquals(':', formatted[7])
+        assertEquals(' ', formatted[10])
+    }
+}

@@ -390,7 +390,77 @@ lands on a report showing the real phone's specs.
 - No compile check possible in this sandbox (no JDK/Android SDK) — first Android
   Studio sync is the real build verification.
 
+## M6 — CameraX 1.7 Viewfinder & Auto Photo ✅
+
+`CameraXViewfinder` live preview with tap-to-focus, pinch-to-zoom, shutter
+capture of in-memory JPEGs, and scoped-storage saves to the system gallery
+(`Pictures/OmniCam`). Navigation: HOME → CAMERA (`AppScreen.CAMERA`).
+
+### What was built
+
+- **`:camera-core` `CameraController`** (interface + `AndroidCameraController`,
+  Hilt-bound singleton): owns `Preview` + `ImageCapture`
+  (`CAPTURE_MODE_MINIMIZE_LATENCY`, flash AUTO). `Preview.setSurfaceProvider`
+  publishes `SurfaceRequest`s on a `StateFlow` for the Compose viewfinder;
+  binds via `ProcessCameraProvider.bindToLifecycle` after awaiting the
+  provider singleton (ListenableFuture bridge — no coroutines-guava dep).
+  Tap-to-focus uses `SurfaceOrientedMeteringPointFactory` + `FLAG_AF|FLAG_AE`
+  (3 s auto-cancel); zoom state is observed into `StateFlow`s
+  (ratio/min/max); `captureJpegBytes()` returns the encoded JPEG via
+  `OnImageCapturedCallback` (planes[0] copy, image always closed).
+- **`:storage` `MediaStoreWriter`**: API 29+ pending-row insert into
+  `Pictures/OmniCam` → write bytes → EXIF (orientation preserved from CameraX
+  bytes; DateTimeOriginal/Make/Model/Software filled) → publish; failures
+  delete the pending row (no half-written gallery entries). Pre-29 fallback
+  writes `getExternalFilesDir` + MediaStore `DATA` row. 100 MB free-space
+  guard throws `InsufficientStorageException` before any write.
+- **`:ui` `CameraScreen` + `CameraViewModel`**: full-bleed viewfinder,
+  manual `detectTapGestures`/`detectTransformGestures` over the surface
+  (tap coords mapped with `MutableCoordinateTransformer`, yellow focus ring
+  for 1.2 s, pinch clamped to the camera's zoom range), shutter captures →
+  `CameraController` → `MediaStoreWriter` with in-flight double-press guard,
+  flip button (BACK↔FRONT rebind), live zoom/facing readout, rotation pushed
+  to both use cases on orientation change, release on dispose. HOME gained
+  an "Open Camera" card (enabled once CAMERA permission is granted).
+- **Tests**: `CameraViewModelTest` (9: bind/bind-failure/flip, capture
+  success + double-press guard, capture/storage-write/insufficient-space
+  failure paths, release), `MediaStoreWriterHelpersTest` (4: orientation
+  mapping incl. normalization, filename/EXIF formats), +2 SkeletonViewModel
+  nav tests (open/close camera). Suites now: `:ui` 28, `:storage` +4,
+  `:device-profiler` 78, `:settings-engine` 32.
+
+### Deliberate deviation: manual gestures instead of built-in ones
+
+CameraX 1.7's built-in `isTapToFocusEnabled`/`isPinchToZoomEnabled` on
+`CameraXViewfinder` internally await via `kotlinx-coroutines-guava` (and drag
+full Guava into the APK). M6 ships its own gesture detectors calling
+`CameraControl` directly — same UX, no hidden dependency, and the focus ring
+lands exactly under the finger. Revisit if CameraX drops the Guava-backed
+gesture implementation.
+
+### Verify on device (Android Studio)
+
+1. Sync + build `fossDebug`, install on a real phone.
+2. First launch → scanning → HOME → grant CAMERA → **Open Camera**: preview
+   streams, tap focuses (yellow ring), pinch zooms (readout top-center),
+   flip swaps front/back.
+3. Shutter → "Saved to gallery · W×H" appears; photo is in the gallery app
+   under `Pictures/OmniCam` with correct orientation (rotate the phone and
+   re-shoot to confirm EXIF/upright pixels). Front captures are **not**
+   mirrored yet (noted for the processing pipeline).
+4. Rotate mid-session: preview stays upright. Leave the camera screen and
+   reopen: camera rebinds cleanly (logcat `OmniCamCamera`).
+5. `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M6
+
+- Auto JPEG only: no RAW/Ultra HDR/extensions yet (M4 plan → M8 capture modes);
+  focus/metering is AF+AE only (no face-priority metering until ML lands).
+- Front-camera JPEGs are not horizontally flipped (mirror selfie fix noted).
+- No compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification.
+
 ### Next
 
-M6 — CameraX 1.7 Viewfinder & Auto Photo (`CameraXViewfinder`, tap-to-focus,
-pinch-to-zoom, Auto JPEG capture, `:storage` MediaStore save).
+M7 — Lens switcher & manual controls groundwork (logical-camera lens pills
+from the profile, exposure/ISO readouts) on top of the M6 viewfinder.
