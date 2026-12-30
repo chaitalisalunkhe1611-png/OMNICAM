@@ -595,8 +595,76 @@ extension session itself is the deliverable.
 - No compile check possible in this sandbox (no JDK/Android SDK) — first
   Android Studio sync is the real build verification.
 
+## M9 — Video Recording & Feature Groups ✅
+
+`Recorder` video capture to the system gallery with plan-driven quality,
+preferred FeatureGroup features (HLG10 / 60 fps / preview stabilization),
+and optional audio. Milestone acceptance: *"10-second video records, saves
+to Gallery, and plays back with A/V sync."*
+
+### What was built
+
+- **`:camera-core` video pipeline**: `bindForVideo()` builds a `Recorder`
+  (ordered `QualitySelector` fallback chain from the plan tier) +
+  `VideoCapture`, and binds `Preview`+`VideoCapture` through a
+  `SessionConfig` with **preferred** FeatureGroups in priority order
+  (`HDR_HLG10` → `FPS_60` → `PREVIEW_STABILIZATION`), so unsupported
+  combinations degrade instead of failing; selected features are logged.
+  Recording goes direct to the gallery via `MediaStoreOutputOptions`
+  (`Movies/OmniCam`, `video/mp4`; pre-API-29 falls back to an
+  external-files `FileOutputOptions` + `MediaScannerConnection` index).
+  `startRecording(audioEnabled)` / `stopRecording()` drive
+  `prepareRecording().start(mainExecutor, …)`; `Start`/`Status`/`Finalize`
+  events feed `isRecording` / `recordingDurationMs` / `lastVideoUri` /
+  `videoError` flows. Photo binds clear the stale `VideoCapture`.
+- **`:ui` `CameraViewModel`**: `CameraScreenMode` (PHOTO/VIDEO) with
+  mode-aware bind/flip; VIDEO plans computed via the M4 engine
+  (`CaptureMode.VIDEO`) and mapped by `videoConfigFor` (resolution →
+  quality tier, HLG codec → `enableHlg10Bit`, fps → `FPS_60`, plan
+  preview-stab flag). `toggleRecording()` starts silent unless
+  `RECORD_AUDIO` is granted; finalize errors/usuccesses surface as
+  transient error/notice messages. Codec/bitrate from the plan are
+  intent only — CameraX doesn't expose encoder selection, it picks per
+  quality (logged at bind).
+- **`:ui` `CameraScreen`**: §6 mode strip (VIDEO | PHOTO; PRO tab is M10),
+  record-button shutter (red dot idle / white square while recording),
+  live `Recording m:ss` status + center pill timer, lens pills hidden in
+  VIDEO (video binds the facing's logical camera), EV slider kept (it
+  drives `CameraControl` in any session). Entering VIDEO requests
+  `RECORD_AUDIO` once (denial = silent recording).
+- **App/manifest**: `RECORD_AUDIO` permission + optional microphone
+  feature; `MainActivity` mirrors the camera-permission flow for audio
+  (initial check + launcher → `CameraViewModel`).
+- **Tests**: +6 `CameraViewModelTest` (plan-derived video config binding —
+  UHD/60/HLG/stab on a Tier-3 fixture, audio granted/denied recording,
+  start-failure error, finalize-error surfacing + clearing, VIDEO→PHOTO
+  rebind). Suites: `:ui` 52, others unchanged (78/32/8).
+
+### Verify on device (Android Studio)
+
+1. Sync + build `fossDebug`, real phone. HOME → Open Camera → **VIDEO** tab
+   (audio permission prompt appears; grant or deny both work).
+2. Shutter (red dot) → recording starts, timer counts in the status line
+   and top pill; tap again → "Video saved to gallery". Find the clip under
+   `Movies/OmniCam` in the gallery: plays with audio (if granted), check
+   resolution/fps in the player and logcat `OmniCamCamera` (`quality=…`,
+   selected features, saved URI).
+3. Flip cameras mid-mode; switch back to PHOTO and capture (extensions/
+   Ultra HDR paths from M8 intact).
+4. `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M9
+
+- Encoder codec/bitrate are CameraX-chosen per quality (no public setter);
+  the M4 plan's Mbps values are recorded as intent in logcat only.
+- Lens pills are photo-mode only (video binds the logical facing camera);
+  per-lens video (e.g. ultrawide recording) is a later refinement.
+- `enableHardwareLowLightBoost` from the plan isn't applied yet (would
+  need Camera2Interop AE-rate hints — revisit with Pro mode M10).
+- No compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification.
+
 ### Next
 
-M9 — Video recording & Feature Groups: CameraX `Recorder` (H.264/HEVC
-10-bit where advertised), 1080p/4K per the M4 video plan, preview
-stabilization + HLG10 via `FeatureGroup`s, gallery save via `:storage`.
+M10 — Pro Mode (`Camera2Interop V2`): manual ISO/shutter/focus/WB sliders +
+EV, RAW toggle with single-shot DNG, auto-hidden on `LEGACY` sensors.

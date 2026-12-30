@@ -25,7 +25,10 @@ import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
 import org.omnicam.camera.CaptureFlashMode
+import org.omnicam.camera.CameraVideoException
 import org.omnicam.camera.VendorExtension
+import org.omnicam.camera.VideoPlanConfig
+import org.omnicam.camera.VideoQualitySetting
 import org.omnicam.profiler.DeviceProfileBuildPhase
 import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.profiler.model.BenchmarkResults
@@ -81,6 +84,10 @@ class CameraViewModelTest {
         override val exposureRange = MutableStateFlow(0..0)
         override val exposureStep = MutableStateFlow(0.33f)
         override val torchEnabled = MutableStateFlow(false)
+        override val isRecording = MutableStateFlow(false)
+        override val recordingDurationMs = MutableStateFlow(0L)
+        override val lastVideoUri = MutableStateFlow<String?>(null)
+        override val videoError = MutableStateFlow<String?>(null)
 
         var boundFacing: CameraLensFacing? = null
         var bindCount = 0
@@ -90,6 +97,11 @@ class CameraViewModelTest {
         var extensionAvailable = true
         var lastExtension: VendorExtension = VendorExtension.NONE
         var lastUltraHdr = false
+        var lastVideoPlan: VideoPlanConfig? = null
+        var bindForVideoCount = 0
+        var videoBound = false
+        var startAudioEnabled: Boolean? = null
+        var startFailure: Throwable? = null
         var lastSetZoomRatio: Float? = null
         var flashModesSet = mutableListOf<CaptureFlashMode>()
         var jpegBytes: ByteArray = byteArrayOf(1, 2, 3)
@@ -104,6 +116,7 @@ class CameraViewModelTest {
             ultraHdr: Boolean,
         ) {
             bindCount += 1
+            videoBound = false
             lastExtension = extension
             lastUltraHdr = ultraHdr
             if (failBind) throw IllegalStateException("no camera")
@@ -125,6 +138,7 @@ class CameraViewModelTest {
         ): Boolean {
             lastExtension = extension
             lastUltraHdr = ultraHdr
+            videoBound = false
             if (!bindByIdSucceeds) return false
             boundCameraId = cameraId
             boundFacing = facing
@@ -134,6 +148,41 @@ class CameraViewModelTest {
                 else VendorExtension.NONE
             isBound.value = true
             return true
+        }
+
+        override suspend fun bindForVideo(
+            lifecycleOwner: LifecycleOwner,
+            facing: CameraLensFacing,
+            targetRotation: Int,
+            plan: VideoPlanConfig,
+        ) {
+            bindForVideoCount += 1
+            lastVideoPlan = plan
+            boundFacing = facing
+            activeFacing.value = facing
+            activeExtension.value = VendorExtension.NONE
+            isBound.value = true
+            videoBound = true
+        }
+
+        override fun startRecording(audioEnabled: Boolean) {
+            startFailure?.let { throw it }
+            if (!videoBound) {
+                throw CameraVideoException("Video is not bound. Switch to VIDEO mode first.")
+            }
+            startAudioEnabled = audioEnabled
+            isRecording.value = true
+        }
+
+        override fun stopRecording() {
+            if (isRecording.value) {
+                isRecording.value = false
+                lastVideoUri.value = "content://media/external/video/media/7"
+            }
+        }
+
+        override fun clearVideoError() {
+            videoError.value = null
         }
 
         override fun setTargetRotation(rotation: Int) = Unit
@@ -165,6 +214,7 @@ class CameraViewModelTest {
 
         override fun release() {
             released = true
+            isRecording.value = false
             isBound.value = false
             activeFacing.value = null
         }
@@ -212,6 +262,10 @@ class CameraViewModelTest {
         hardwareLevel: HardwareLevel = HardwareLevel.LEVEL_3,
         supportsUltraHdr: Boolean = false,
         supportsRaw: Boolean = false,
+        supportsTenBitHlg: Boolean = false,
+        supportsPreviewStab: Boolean = false,
+        maxVideoResolution: String? = null,
+        supportedVideoFps: List<Int> = emptyList(),
     ) = CameraSensorProfile(
         id = id,
         isLogical = isLogical,
@@ -221,6 +275,10 @@ class CameraViewModelTest {
         lensLabel = label,
         supportsUltraHdr = supportsUltraHdr,
         supportsRaw = supportsRaw,
+        supportsTenBitHlg = supportsTenBitHlg,
+        supportsPreviewStab = supportsPreviewStab,
+        maxVideoResolution = maxVideoResolution,
+        supportedVideoFps = supportedVideoFps,
     )
 
     private fun profileWithTripleBackAndFront() = DeviceProfile(
@@ -285,6 +343,29 @@ class CameraViewModelTest {
 
     private fun burstProfile() = pixelProfile().copy(
         benchmarks = BenchmarkResults(storageWriteMBps = 400.0, useVulkanCompute = true),
+    )
+
+    private fun pixelVideoProfile() = DeviceProfile(
+        buildFingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
+        profiledAtEpochMs = 1_700_000_000_000L,
+        deviceTier = 3,
+        system = SystemInfo(
+            apiLevel = 36,
+            mediaPerformanceClass = 35,
+            totalRamMb = 12288,
+            isLowRamDevice = false,
+        ),
+        cameras = listOf(
+            camera(
+                id = "1",
+                label = LensLabel.WIDE,
+                focal = 24.0,
+                supportsTenBitHlg = true,
+                supportsPreviewStab = true,
+                maxVideoResolution = "3840x2160",
+                supportedVideoFps = listOf(30, 60),
+            ),
+        ),
     )
 
     private fun viewModel(
@@ -638,5 +719,115 @@ class CameraViewModelTest {
                 VendorExtension.NONE,
             ),
         )
+    }
+
+    @Test
+    fun selectMode_video_bindsPlanDerivedConfig() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(pixelVideoProfile()),
+        )
+        advanceUntilIdle()
+
+        viewModel.selectMode(CameraScreenMode.VIDEO, FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        assertEquals(CameraScreenMode.VIDEO, viewModel.uiState.value.screenMode)
+        assertEquals(1, controller.bindForVideoCount)
+        assertEquals(
+            VideoPlanConfig(
+                quality = VideoQualitySetting.UHD,
+                frameRate = 60,
+                enableHlg10Bit = true,
+                enablePreviewStabilization = true,
+            ),
+            controller.lastVideoPlan,
+        )
+        assertEquals("3840x2160", viewModel.uiState.value.activePlan?.resolution)
+    }
+
+    @Test
+    fun toggleRecording_audioGranted_startsWithAudioAndStopsToNotice() =
+        runTest(testDispatcher.scheduler) {
+            val (viewModel, controller, _) = viewModel(
+                repository = FakeRepository(pixelVideoProfile()),
+            )
+            advanceUntilIdle()
+            viewModel.setAudioPermissionGranted(true)
+            viewModel.selectMode(CameraScreenMode.VIDEO, FakeLifecycleOwner(), targetRotation = 0)
+            advanceUntilIdle()
+
+            viewModel.toggleRecording()
+            advanceUntilIdle()
+            assertTrue(controller.isRecording.value)
+            assertEquals(true, controller.startAudioEnabled)
+
+            viewModel.toggleRecording()
+            advanceUntilIdle()
+            assertFalse(controller.isRecording.value)
+            assertEquals("Video saved to gallery", viewModel.uiState.value.noticeMessage)
+        }
+
+    @Test
+    fun toggleRecording_audioDenied_startsSilent() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(pixelVideoProfile()),
+        )
+        advanceUntilIdle()
+        viewModel.selectMode(CameraScreenMode.VIDEO, FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        viewModel.toggleRecording()
+        advanceUntilIdle()
+
+        assertEquals(false, controller.startAudioEnabled)
+        assertTrue(controller.isRecording.value)
+    }
+
+    @Test
+    fun toggleRecording_startFailure_setsError() = runTest(testDispatcher.scheduler) {
+        val controller = FakeCameraController().apply {
+            startFailure = CameraVideoException("nope")
+        }
+        val (viewModel, _, _) = viewModel(
+            controller = controller,
+            repository = FakeRepository(pixelVideoProfile()),
+        )
+        advanceUntilIdle()
+        viewModel.selectMode(CameraScreenMode.VIDEO, FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        viewModel.toggleRecording()
+        advanceUntilIdle()
+
+        assertEquals("nope", viewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun videoErrorFlow_surfacesMessageAndClears() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel()
+        advanceUntilIdle()
+
+        controller.videoError.value = "Recording failed (error 2)."
+        advanceUntilIdle()
+
+        assertEquals("Recording failed (error 2).", viewModel.uiState.value.errorMessage)
+        assertNull(controller.videoError.value)
+    }
+
+    @Test
+    fun selectMode_backToPhoto_rebindsPhotoLens() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(pixelVideoProfile()),
+        )
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+
+        viewModel.selectMode(CameraScreenMode.VIDEO, owner, targetRotation = 0)
+        advanceUntilIdle()
+        viewModel.selectMode(CameraScreenMode.PHOTO, owner, targetRotation = 0)
+        advanceUntilIdle()
+
+        assertEquals(CameraScreenMode.PHOTO, viewModel.uiState.value.screenMode)
+        assertEquals("1", controller.boundCameraId)
     }
 }

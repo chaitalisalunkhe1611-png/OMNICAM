@@ -36,6 +36,11 @@ class MainActivity : ComponentActivity() {
             ) { granted ->
                 skeletonViewModel.setCameraPermissionGranted(granted)
             }
+            val audioPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                cameraViewModel.setAudioPermissionGranted(granted)
+            }
 
             LaunchedEffect(Unit) {
                 val granted = ContextCompat.checkSelfPermission(
@@ -43,6 +48,11 @@ class MainActivity : ComponentActivity() {
                     Manifest.permission.CAMERA,
                 ) == PackageManager.PERMISSION_GRANTED
                 skeletonViewModel.setCameraPermissionGranted(granted)
+                val audioGranted = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                cameraViewModel.setAudioPermissionGranted(audioGranted)
                 skeletonViewModel.loadEnvironment()
             }
 
@@ -52,6 +62,9 @@ class MainActivity : ComponentActivity() {
                     cameraViewModel = cameraViewModel,
                     onRequestCameraPermission = {
                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    },
+                    onRequestAudioPermission = {
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     },
                     onExportProfileJson = { json -> shareProfileJson(json) },
                 )

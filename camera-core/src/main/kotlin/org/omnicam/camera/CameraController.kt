@@ -1,6 +1,11 @@
 package org.omnicam.camera
 
+import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -11,13 +16,25 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.ProcessCameraProvider
+import androidx.camera.core.SessionConfig
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.TorchState
 import androidx.camera.core.ZoomState
+import androidx.camera.core.featuregroup.GroupableFeature
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionSessionConfig
 import androidx.camera.extensions.ExtensionsManager
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.OutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
@@ -28,6 +45,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -36,6 +57,10 @@ import kotlin.coroutines.resumeWithException
 
 /** Thrown when a still capture fails (CameraX reports the cause). */
 class CameraCaptureException(message: String, cause: Throwable? = null) :
+    Exception(message, cause)
+
+/** Thrown when recording cannot start (not bound, already recording, ...). */
+class CameraVideoException(message: String, cause: Throwable? = null) :
     Exception(message, cause)
 
 /** Domain flash mode for still capture (maps to `ImageCapture.FLASH_MODE_*`). */
@@ -53,14 +78,37 @@ enum class VendorExtension {
     BOKEH,
 }
 
+/** Video resolution tier requested from the settings-engine plan (M9). */
+enum class VideoQualitySetting {
+    UHD,
+    FHD,
+    HD,
+    SD,
+}
+
 /**
- * Owns the CameraX preview + still-capture pipeline for the auto-photo
- * screen: lifecycle binding (by facing or by exact camera ID for physical
- * lens switching), optional OEM extension sessions and Ultra HDR output
- * (M8), the [SurfaceRequest] stream the Compose viewfinder renders,
- * tap-to-focus metering, pinch zoom, flash cycling, exposure
- * compensation, torch state, and in-memory JPEG capture (bytes are handed
- * to `:storage` for the MediaStore write).
+ * Video session decisions derived from a settings-engine VIDEO plan:
+ * target quality, frame rate (60 requests the FPS_60 feature group),
+ * 10-bit HLG output, and preview stabilization — all requested as
+ * *preferred* FeatureGroup features so unsupported combinations degrade
+ * gracefully instead of failing the bind.
+ */
+data class VideoPlanConfig(
+    val quality: VideoQualitySetting,
+    val frameRate: Int,
+    val enableHlg10Bit: Boolean,
+    val enablePreviewStabilization: Boolean,
+)
+
+/**
+ * Owns the CameraX preview + capture pipeline for the auto-photo screen:
+ * lifecycle binding (by facing or by exact camera ID for physical lens
+ * switching), optional OEM extension sessions and Ultra HDR output (M8),
+ * video recording with FeatureGroup sessions (M9), the [SurfaceRequest]
+ * stream the Compose viewfinder renders, tap-to-focus metering, pinch
+ * zoom, flash cycling, exposure compensation, torch state, and in-memory
+ * JPEG capture (bytes are handed to `:storage` for the MediaStore write).
+ * Videos record straight into the system gallery (MediaStore).
  */
 interface CameraController {
     /** Latest preview surface request; null until the camera is bound. */
@@ -102,6 +150,18 @@ interface CameraController {
     /** Whether the torch is currently on. */
     val torchEnabled: StateFlow<Boolean>
 
+    /** True while a video recording is running. */
+    val isRecording: StateFlow<Boolean>
+
+    /** Elapsed recording time in milliseconds (0 while idle). */
+    val recordingDurationMs: StateFlow<Long>
+
+    /** Gallery URI (string form) of the most recently finalized video. */
+    val lastVideoUri: StateFlow<String?>
+
+    /** Last recording finalize failure, cleared via [clearVideoError]. */
+    val videoError: StateFlow<String?>
+
     /**
      * Binds Preview + ImageCapture for [facing] to [lifecycleOwner],
      * optionally inside an OEM [extension] session and/or with Ultra HDR
@@ -133,6 +193,19 @@ interface CameraController {
         ultraHdr: Boolean = false,
     ): Boolean
 
+    /**
+     * Binds Preview + VideoCapture for [facing] with the M9 [plan]
+     * (quality + preferred FeatureGroup features). Any in-flight recording
+     * is stopped first.
+     * @throws IllegalStateException when no camera matches [facing]
+     */
+    suspend fun bindForVideo(
+        lifecycleOwner: LifecycleOwner,
+        facing: CameraLensFacing,
+        targetRotation: Int,
+        plan: VideoPlanConfig,
+    )
+
     /** Updates the target rotation (a `Surface.ROTATION_*` constant) of both use cases. */
     fun setTargetRotation(rotation: Int)
 
@@ -154,6 +227,20 @@ interface CameraController {
 
     /** Turns the torch on/off (meaningful when [hasFlashUnit] is true). */
     fun setTorchEnabled(enabled: Boolean)
+
+    /**
+     * Starts recording into the gallery (`Movies/OmniCam`). Call from the
+     * main thread. [isRecording] flips true on the Start event; completion
+     * surfaces via [lastVideoUri] / [videoError].
+     * @throws CameraVideoException when video is not bound or already recording
+     */
+    fun startRecording(audioEnabled: Boolean)
+
+    /** Stops the in-flight recording (finalize arrives asynchronously). */
+    fun stopRecording()
+
+    /** Clears a previously reported [videoError]. */
+    fun clearVideoError()
 
     /**
      * Captures one JPEG into memory and returns its bytes (already upright;
@@ -211,13 +298,29 @@ class AndroidCameraController @Inject constructor(
     private val _torchEnabled = MutableStateFlow(false)
     override val torchEnabled: StateFlow<Boolean> = _torchEnabled.asStateFlow()
 
+    private val _isRecording = MutableStateFlow(false)
+    override val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
+
+    private val _recordingDurationMs = MutableStateFlow(0L)
+    override val recordingDurationMs: StateFlow<Long> = _recordingDurationMs.asStateFlow()
+
+    private val _lastVideoUri = MutableStateFlow<String?>(null)
+    override val lastVideoUri: StateFlow<String?> = _lastVideoUri.asStateFlow()
+
+    private val _videoError = MutableStateFlow<String?>(null)
+    override val videoError: StateFlow<String?> = _videoError.asStateFlow()
+
     private val preview: Preview = Preview.Builder().build().apply {
         // CameraXViewfinder completes each SurfaceRequest we publish here.
         setSurfaceProvider { request -> _surfaceRequests.value = request }
     }
 
-    /** Rebuilt on every bind (output format / flash mode are build-time). */
+    /** Rebuilt on every photo bind (output format / flash mode are build-time). */
     private var imageCapture: ImageCapture = buildImageCapture(ImageCapture.OUTPUT_FORMAT_JPEG)
+
+    /** Rebuilt on every video bind (quality is build-time). */
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
 
     private var boundCamera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
@@ -304,6 +407,97 @@ class AndroidCameraController @Inject constructor(
         }
     }
 
+    override suspend fun bindForVideo(
+        lifecycleOwner: LifecycleOwner,
+        facing: CameraLensFacing,
+        targetRotation: Int,
+        plan: VideoPlanConfig,
+    ) {
+        withContext(Dispatchers.Main) {
+            stopRecordingInternal()
+            val provider = awaitCameraProvider()
+            cameraProvider = provider
+            val selector = facing.toCameraSelector()
+            val available = runCatching { provider.hasCamera(selector) }
+                .getOrElse {
+                    Log.w(TAG, "hasCamera check failed for $facing", it)
+                    false
+                }
+            if (!available) {
+                throw IllegalStateException("No camera available for facing $facing")
+            }
+
+            stopObservingControls()
+            provider.unbindAll()
+
+            val recorder = Recorder.Builder()
+                .setQualitySelector(qualitySelectorFor(plan.quality))
+                .build()
+            val capture = VideoCapture.withOutput(recorder)
+            videoCapture = capture
+            preview.targetRotation = targetRotation
+            capture.targetRotation = targetRotation
+
+            // Preferred (best-effort) features in priority order: HLG > 60fps > stab.
+            val features = mutableListOf<GroupableFeature>()
+            if (plan.enableHlg10Bit) features += GroupableFeature.HDR_HLG10
+            if (plan.frameRate >= 60) features += GroupableFeature.FPS_60
+            if (plan.enablePreviewStabilization) features += GroupableFeature.PREVIEW_STABILIZATION
+
+            val camera = if (features.isEmpty()) {
+                provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+            } else {
+                val sessionConfig = SessionConfig(
+                    useCases = listOf(preview, capture),
+                    preferredFeatureGroup = features,
+                )
+                sessionConfig.setFeatureSelectionListener(
+                    ContextCompat.getMainExecutor(context),
+                ) { selected ->
+                    Log.d(TAG, "Video session features selected: $selected")
+                }
+                runCatching {
+                    provider.bindToLifecycle(lifecycleOwner, selector, sessionConfig)
+                }.onFailure {
+                    Log.w(TAG, "FeatureGroup video session failed; plain bind.", it)
+                }.getOrNull() ?: provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+            }
+
+            boundCamera = camera
+            camera.cameraInfo.zoomState.observeForever(zoomObserver)
+            camera.cameraInfo.exposureState.observeForever(exposureObserver)
+            camera.cameraInfo.torchState.observeForever(torchObserver)
+            _hasFlashUnit.value = camera.cameraInfo.hasFlashUnit()
+            _activeExtension.value = VendorExtension.NONE
+            _activeFacing.value = facing
+            _isBound.value = true
+            Log.d(
+                TAG,
+                "Bound video camera facing=$facing rotation=$targetRotation " +
+                    "quality=${plan.quality} fps=${plan.frameRate} " +
+                    "hlg=${plan.enableHlg10Bit} stab=${plan.enablePreviewStabilization}",
+            )
+        }
+    }
+
+    /** Ordered quality fallback chain starting at the plan's target tier. */
+    private fun qualitySelectorFor(target: VideoQualitySetting): QualitySelector {
+        val ordered = when (target) {
+            VideoQualitySetting.UHD ->
+                listOf(Quality.UHD, Quality.QHD, Quality.FHD, Quality.HD, Quality.SD)
+            VideoQualitySetting.FHD ->
+                listOf(Quality.FHD, Quality.HD, Quality.SD)
+            VideoQualitySetting.HD ->
+                listOf(Quality.HD, Quality.SD)
+            VideoQualitySetting.SD ->
+                listOf(Quality.SD)
+        }
+        return QualitySelector.fromOrderedList(
+            ordered,
+            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+        )
+    }
+
     /** Main-thread bind shared by facing and camera-ID selectors. */
     private fun bindLocked(
         provider: ProcessCameraProvider,
@@ -317,6 +511,8 @@ class AndroidCameraController @Inject constructor(
     ) {
         stopObservingControls()
         provider.unbindAll()
+        // Photo binds never keep a stale video use case around.
+        videoCapture = null
 
         val useUltraHdr = ultraHdr && isUltraHdrSupported(provider, selector)
         if (ultraHdr && !useUltraHdr) {
@@ -406,6 +602,7 @@ class AndroidCameraController @Inject constructor(
     override fun setTargetRotation(rotation: Int) {
         preview.targetRotation = rotation
         imageCapture.targetRotation = rotation
+        videoCapture?.targetRotation = rotation
     }
 
     override fun tapToFocus(x: Float, y: Float, widthPx: Float, heightPx: Float) {
@@ -440,6 +637,117 @@ class AndroidCameraController @Inject constructor(
 
     override fun setTorchEnabled(enabled: Boolean) {
         boundCamera?.cameraControl?.enableTorch(enabled)
+    }
+
+    override fun startRecording(audioEnabled: Boolean) {
+        val capture = videoCapture
+            ?: throw CameraVideoException("Video is not bound. Switch to VIDEO mode first.")
+        if (activeRecording != null) {
+            throw CameraVideoException("A recording is already in progress.")
+        }
+        _videoError.value = null
+        val outputOptions = createVideoOutputOptions()
+        val pending = capture.output.prepareRecording(context, outputOptions)
+        if (audioEnabled) {
+            pending.withAudioEnabled()
+        }
+        activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+            onVideoEvent(event)
+        }
+        Log.d(TAG, "Recording requested (audio=$audioEnabled).")
+    }
+
+    override fun stopRecording() {
+        stopRecordingInternal()
+    }
+
+    override fun clearVideoError() {
+        _videoError.value = null
+    }
+
+    private fun stopRecordingInternal() {
+        val recording = activeRecording ?: run {
+            _isRecording.value = false
+            return
+        }
+        runCatching { recording.stop() }
+            .onFailure { Log.w(TAG, "stop() failed during teardown.", it) }
+        // Finalize event (if any) arrives asynchronously and clears state.
+    }
+
+    private fun onVideoEvent(event: VideoRecordEvent) {
+        when (event) {
+            is VideoRecordEvent.Start -> {
+                _isRecording.value = true
+                _recordingDurationMs.value = 0L
+                Log.d(TAG, "Recording started.")
+            }
+            is VideoRecordEvent.Status -> {
+                _recordingDurationMs.value = event.recordingStats.recordedDurationNanos / 1_000_000L
+            }
+            is VideoRecordEvent.Finalize -> {
+                activeRecording?.let { runCatching { it.close() } }
+                activeRecording = null
+                _isRecording.value = false
+                _recordingDurationMs.value = 0L
+                if (event.hasError()) {
+                    _videoError.value = "Recording failed (error ${event.error})."
+                    Log.w(TAG, "Recording finalize error: ${event.error}")
+                } else {
+                    val uri = event.outputResults.outputUri
+                    val file = runCatching { event.outputResults.file }.getOrNull()
+                    when {
+                        uri != null -> {
+                            _lastVideoUri.value = uri.toString()
+                            Log.d(TAG, "Video saved: $uri")
+                        }
+                        file != null -> scanVideoFile(file)
+                        else -> {
+                            _videoError.value = "Recording finished without an output."
+                            Log.w(TAG, "Recording finalize carried no output.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Pre-API-29 path: index the file we recorded to `getExternalFilesDir`. */
+    private fun scanVideoFile(file: File) {
+        MediaScannerConnection.scanFile(
+            context,
+            arrayOf(file.absolutePath),
+            arrayOf("video/mp4"),
+        ) { _, scannedUri ->
+            _lastVideoUri.value = scannedUri?.toString() ?: file.absolutePath
+            Log.d(TAG, "Video file indexed: $file")
+        }
+    }
+
+    private fun createVideoOutputOptions(): OutputOptions {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, videoFileName())
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/OmniCam")
+            }
+            MediaStoreOutputOptions.Builder(
+                context.contentResolver,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            )
+                .setContentValues(values)
+                .build()
+        } else {
+            val directory = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                ?: File(context.cacheDir, "movies")
+            directory.mkdirs()
+            FileOutputOptions.Builder(File(directory, videoFileName())).build()
+        }
+    }
+
+    private fun videoFileName(): String {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        return "omnicam_VID_$stamp.mp4"
     }
 
     override suspend fun captureJpegBytes(): ByteArray {
@@ -479,15 +787,21 @@ class AndroidCameraController @Inject constructor(
     }
 
     override fun release() {
+        stopRecordingInternal()
+        activeRecording?.let { runCatching { it.close() } }
+        activeRecording = null
         stopObservingControls()
         cameraProvider?.unbindAll()
         boundCamera = null
+        videoCapture = null
         _surfaceRequests.value = null
         _activeFacing.value = null
         _isBound.value = false
         _hasFlashUnit.value = false
         _torchEnabled.value = false
         _activeExtension.value = VendorExtension.NONE
+        _isRecording.value = false
+        _recordingDurationMs.value = 0L
     }
 
     private fun stopObservingControls() {

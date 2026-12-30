@@ -21,6 +21,7 @@ fun OmniCamRoot(
     viewModel: SkeletonViewModel,
     cameraViewModel: CameraViewModel,
     onRequestCameraPermission: () -> Unit,
+    onRequestAudioPermission: () -> Unit,
     onExportProfileJson: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -50,6 +51,7 @@ fun OmniCamRoot(
         AppScreen.CAMERA -> CameraScreen(
             viewModel = cameraViewModel,
             onBack = viewModel::closeCamera,
+            onRequestAudioPermission = onRequestAudioPermission,
             modifier = modifier,
         )
         AppScreen.DIAGNOSTICS -> DiagnosticsScreen(

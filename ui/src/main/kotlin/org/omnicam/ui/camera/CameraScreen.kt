@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -67,6 +68,7 @@ import kotlin.math.roundToInt
 fun CameraScreen(
     viewModel: CameraViewModel,
     onBack: () -> Unit,
+    onRequestAudioPermission: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -80,6 +82,8 @@ fun CameraScreen(
     val exposureRange by viewModel.exposureRange.collectAsStateWithLifecycle()
     val exposureStep by viewModel.exposureStep.collectAsStateWithLifecycle()
     val activeExtension by viewModel.activeExtension.collectAsStateWithLifecycle()
+    val isRecording by viewModel.isRecording.collectAsStateWithLifecycle()
+    val recordingDurationMs by viewModel.recordingDurationMs.collectAsStateWithLifecycle()
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
@@ -214,10 +218,12 @@ fun CameraScreen(
             } else {
                 Box(modifier = Modifier.size(48.dp))
             }
-            val pillText = if (uiState.activePlan != null || uiState.extensionOverride != null) {
-                planStatusText(uiState.activePlan, uiState.extensionOverride, activeExtension)
-            } else {
-                null
+            val pillText = when {
+                uiState.screenMode == CameraScreenMode.VIDEO ->
+                    if (isRecording) formatRecordingTime(recordingDurationMs) else "VIDEO"
+                uiState.activePlan != null || uiState.extensionOverride != null ->
+                    planStatusText(uiState.activePlan, uiState.extensionOverride, activeExtension)
+                else -> null
             }
             Text(
                 text = readoutText(zoomRatio, uiState, pillText),
@@ -226,7 +232,9 @@ fun CameraScreen(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50.dp))
                     .background(Color.White.copy(alpha = 0.25f))
-                    .clickable { viewModel.cycleExtensionOverride(lifecycleOwner, currentRotation()) }
+                    .clickable(enabled = uiState.screenMode == CameraScreenMode.PHOTO) {
+                        viewModel.cycleExtensionOverride(lifecycleOwner, currentRotation())
+                    }
                     .padding(horizontal = 12.dp, vertical = 6.dp),
             )
             IconButton(onClick = onBack) {
@@ -247,7 +255,13 @@ fun CameraScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val recordingStatus = if (isRecording) {
+                "Recording " + formatRecordingTime(recordingDurationMs)
+            } else {
+                null
+            }
             val statusText = uiState.errorMessage
+                ?: recordingStatus
                 ?: uiState.burstStatus
                 ?: uiState.noticeMessage
                 ?: uiState.lastSavedPhoto?.let { saved ->
@@ -307,7 +321,7 @@ fun CameraScreen(
                 )
             }
 
-            if (uiState.lensOptions.size > 1) {
+            if (uiState.screenMode == CameraScreenMode.PHOTO && uiState.lensOptions.size > 1) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     uiState.lensOptions.forEach { option ->
                         val selected = activeLens?.cameraId == option.cameraId
@@ -337,7 +351,24 @@ fun CameraScreen(
                 }
             }
 
-            // Main row: flip | shutter | spacer (thumbnail slot lands later).
+            // Mode strip (VIDEO | PHOTO; the PRO tab lands with M10).
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ModeTab(
+                    label = "VIDEO",
+                    selected = uiState.screenMode == CameraScreenMode.VIDEO,
+                ) {
+                    viewModel.selectMode(CameraScreenMode.VIDEO, lifecycleOwner, currentRotation())
+                    if (!uiState.audioPermissionGranted) onRequestAudioPermission()
+                }
+                ModeTab(
+                    label = "PHOTO",
+                    selected = uiState.screenMode == CameraScreenMode.PHOTO,
+                ) {
+                    viewModel.selectMode(CameraScreenMode.PHOTO, lifecycleOwner, currentRotation())
+                }
+            }
+
+            // Main row: flip | shutter/record | spacer (thumbnail slot lands later).
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -355,25 +386,65 @@ fun CameraScreen(
                         tint = Color.White,
                     )
                 }
+                val isVideoMode = uiState.screenMode == CameraScreenMode.VIDEO
                 Box(
                     modifier = Modifier
                         .size(72.dp)
                         .clip(CircleShape)
-                        .background(Color.White)
-                        .border(4.dp, Color.Gray, CircleShape)
-                        .clickable(enabled = !uiState.isCapturing && request != null) {
-                            viewModel.takePhoto()
+                        .background(if (isVideoMode) Color.Transparent else Color.White)
+                        .border(4.dp, if (isVideoMode) Color.White else Color.Gray, CircleShape)
+                        .clickable(
+                            enabled = request != null && !uiState.isBinding &&
+                                (isVideoMode || !uiState.isCapturing),
+                        ) {
+                            if (isVideoMode) viewModel.toggleRecording() else viewModel.takePhoto()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (uiState.isCapturing) {
-                        CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                    when {
+                        !isVideoMode && uiState.isCapturing ->
+                            CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                        isVideoMode && isRecording ->
+                            Box(
+                                Modifier
+                                    .size(26.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color.White),
+                            )
+                        isVideoMode ->
+                            Box(
+                                Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Red),
+                            )
+                        else -> Unit
                     }
                 }
                 Box(modifier = Modifier.size(48.dp))
             }
         }
     }
+}
+
+/** Mode-strip tab (VIDEO/PHOTO); selected tab is white + bold. */
+@Composable
+private fun ModeTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = if (selected) Color.White else Color.White.copy(alpha = 0.55f),
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+/** Formats a recording duration as `m:ss`. */
+private fun formatRecordingTime(durationMs: Long): String {
+    val totalSeconds = (durationMs / 1000).toInt()
+    return String.format(Locale.US, "%d:%02d", totalSeconds / 60, totalSeconds % 60)
 }
 
 private fun readoutText(

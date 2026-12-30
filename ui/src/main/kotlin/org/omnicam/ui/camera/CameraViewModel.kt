@@ -14,8 +14,11 @@ import kotlinx.coroutines.launch
 import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
+import org.omnicam.camera.CameraVideoException
 import org.omnicam.camera.CaptureFlashMode
 import org.omnicam.camera.VendorExtension
+import org.omnicam.camera.VideoPlanConfig
+import org.omnicam.camera.VideoQualitySetting
 import org.omnicam.camera.toCameraLensFacing
 import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.profiler.model.CameraSensorProfile
@@ -28,6 +31,7 @@ import org.omnicam.settings.model.MemoryState
 import org.omnicam.settings.model.OutputFormat
 import org.omnicam.settings.model.SceneContext
 import org.omnicam.settings.model.ThermalState
+import org.omnicam.settings.model.VideoCodec
 import org.omnicam.storage.InsufficientStorageException
 import org.omnicam.storage.JpegToSave
 import org.omnicam.storage.MediaStoreWriter
@@ -35,7 +39,13 @@ import org.omnicam.storage.SavedPhoto
 import org.omnicam.storage.StorageWriteException
 import javax.inject.Inject
 
-/** UI state for the auto-photo screen (M6 capture + M7 lens/flash + M8 plan). */
+/** Capture mode tab (DESIGN.md section 6 mode strip; PRO tab lands in M10). */
+enum class CameraScreenMode {
+    PHOTO,
+    VIDEO,
+}
+
+/** UI state for the camera screen (M6 capture + M7 lens/flash + M8 plan + M9 video). */
 data class CameraUiState(
     val facing: CameraLensFacing = CameraLensFacing.BACK,
     val isBinding: Boolean = false,
@@ -45,7 +55,7 @@ data class CameraUiState(
     val lastSavedPhoto: SavedPhoto? = null,
     /** Transient capture/save failure shown until dismissed. */
     val errorMessage: String? = null,
-    /** Transient success notice (e.g. burst completion), mutually exclusive-ish with errors. */
+    /** Transient success notice (e.g. burst/video completion). */
     val noticeMessage: String? = null,
     /** Live capture progress ("Capturing 3/8") while a burst runs. */
     val burstStatus: String? = null,
@@ -59,6 +69,10 @@ data class CameraUiState(
     val activePlan: CapturePlan? = null,
     /** Manual extension override (M8 device-test groundwork); null = engine AUTO. */
     val extensionOverride: ExtensionMode? = null,
+    /** Active mode tab. */
+    val screenMode: CameraScreenMode = CameraScreenMode.PHOTO,
+    /** RECORD_AUDIO grant state (drives whether recordings carry audio). */
+    val audioPermissionGranted: Boolean = false,
 )
 
 /** Maps the settings-engine extension decision onto the camera-core domain enum. */
@@ -104,6 +118,37 @@ internal fun planStatusText(
 }
 
 /**
+ * Maps a settings-engine VIDEO plan onto the camera-core video session
+ * config. Codec/bitrate intent from the plan is honored where CameraX
+ * exposes it (HLG10 via FeatureGroup, 60 fps via FPS_60); the chosen
+ * encoder/bitrate itself is selected by CameraX per quality.
+ */
+internal fun videoConfigFor(plan: CapturePlan): VideoPlanConfig {
+    val quality = when (plan.resolution) {
+        RES_4K -> VideoQualitySetting.UHD
+        RES_1080P -> VideoQualitySetting.FHD
+        else -> VideoQualitySetting.HD
+    }
+    return VideoPlanConfig(
+        quality = quality,
+        frameRate = plan.videoFps,
+        enableHlg10Bit = plan.videoCodec == VideoCodec.HEVC_10BIT_HLG,
+        enablePreviewStabilization = plan.enablePreviewStabilization,
+    )
+}
+
+private const val RES_4K = "3840x2160"
+private const val RES_1080P = "1920x1080"
+
+/** Fallback video config when no profile is available yet. */
+private val DEFAULT_VIDEO_CONFIG = VideoPlanConfig(
+    quality = VideoQualitySetting.FHD,
+    frameRate = 30,
+    enableHlg10Bit = false,
+    enablePreviewStabilization = false,
+)
+
+/**
  * Neutral daylight scene used until real scene inputs exist (lux sensor /
  * ML scene tags are later milestones). Deliberately conservative: the
  * engine stays in plain AUTO/JPEG (+ Ultra HDR where the tier qualifies)
@@ -115,13 +160,13 @@ private val NEUTRAL_SCENE = SceneContext(lux = NEUTRAL_LUX)
 private const val NEUTRAL_LUX = 300f
 
 /**
- * Drives the auto-photo screen: binds the [CameraController] to the screen's
- * lifecycle owner, switches physical lenses from the device profile
- * (falling back to digital zoom when a lens ID cannot be bound), computes a
- * settings-engine [CapturePlan] per camera and applies its extension /
- * Ultra HDR decisions at bind time, cycles flash, adjusts exposure
- * compensation, and runs capture → save (honoring plan burst counts) on
- * shutter presses.
+ * Drives the camera screen: binds the [CameraController] to the screen's
+ * lifecycle owner in PHOTO or VIDEO mode, switches physical lenses from
+ * the device profile (zoom fallback when a lens ID cannot be bound),
+ * computes settings-engine plans per camera (photo extensions/Ultra HDR
+ * at bind time; video quality/feature groups for recording), cycles
+ * flash, adjusts exposure compensation, and runs capture → save
+ * (honoring plan burst counts) or record → gallery on shutter presses.
  */
 @HiltViewModel
 class CameraViewModel @Inject constructor(
@@ -148,7 +193,17 @@ class CameraViewModel @Inject constructor(
     /** Extension actually engaged by the bound session (status-pill truth). */
     val activeExtension: StateFlow<VendorExtension> = cameraController.activeExtension
 
+    /** True while a video recording runs (M9). */
+    val isRecording: StateFlow<Boolean> = cameraController.isRecording
+
+    /** Elapsed recording time while recording (M9). */
+    val recordingDurationMs: StateFlow<Long> = cameraController.recordingDurationMs
+
+    /** Uri string of the most recently finalized video (M9). */
+    val lastVideoUri: StateFlow<String?> = cameraController.lastVideoUri
+
     private var latestProfile: DeviceProfile? = null
+    private var seenVideoUri: String? = null
 
     init {
         viewModelScope.launch {
@@ -164,6 +219,22 @@ class CameraViewModel @Inject constructor(
                         activeLens = activeLens,
                         activePlan = computePlanForActive(profile, activeLens, state.facing),
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            cameraController.videoError.collect { error ->
+                if (error != null) {
+                    _uiState.update { it.copy(errorMessage = error) }
+                    cameraController.clearVideoError()
+                }
+            }
+        }
+        viewModelScope.launch {
+            cameraController.lastVideoUri.collect { uri ->
+                if (uri != null && uri != seenVideoUri) {
+                    seenVideoUri = uri
+                    _uiState.update { it.copy(noticeMessage = "Video saved to gallery") }
                 }
             }
         }
@@ -287,8 +358,10 @@ class CameraViewModel @Inject constructor(
      * Cycles the manual extension override AUTO → NIGHT → HDR → BOKEH → AUTO
      * (M8 groundwork so extension sessions are device-testable before real
      * scene inputs exist) and rebinds the active lens with the new decision.
+     * PHOTO mode only.
      */
     fun cycleExtensionOverride(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
+        if (_uiState.value.screenMode != CameraScreenMode.PHOTO) return
         val next = when (_uiState.value.extensionOverride) {
             null -> ExtensionMode.NIGHT
             ExtensionMode.NIGHT -> ExtensionMode.HDR
@@ -305,12 +378,77 @@ class CameraViewModel @Inject constructor(
         }
     }
 
-    /** Switches BACK <-> FRONT, selecting that facing's main verified lens. */
+    /** Switches the mode tab: stops any recording, then rebinds for [mode]. */
+    fun selectMode(mode: CameraScreenMode, lifecycleOwner: LifecycleOwner, targetRotation: Int) {
+        val state = _uiState.value
+        if (mode == state.screenMode && cameraController.isBound.value) return
+        if (cameraController.isRecording.value) {
+            cameraController.stopRecording()
+        }
+        _uiState.update {
+            it.copy(
+                screenMode = mode,
+                errorMessage = null,
+                noticeMessage = null,
+                burstStatus = null,
+            )
+        }
+        when (mode) {
+            CameraScreenMode.VIDEO -> bindVideoInternal(lifecycleOwner, targetRotation)
+            CameraScreenMode.PHOTO -> {
+                val activeLens = _uiState.value.activeLens
+                if (activeLens != null) {
+                    bindLensInternal(activeLens, lifecycleOwner, targetRotation)
+                } else {
+                    bindCamera(lifecycleOwner, targetRotation)
+                }
+            }
+        }
+    }
+
+    /** Binds the video session for the current facing with its computed plan. */
+    private fun bindVideoInternal(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
+        if (_uiState.value.isBinding) return
+        val facing = _uiState.value.facing
+        val plan = computeVideoPlan()
+        val config = plan?.let(::videoConfigFor) ?: DEFAULT_VIDEO_CONFIG
+        _uiState.update { it.copy(isBinding = true, bindError = null) }
+        viewModelScope.launch {
+            try {
+                cameraController.bindForVideo(
+                    lifecycleOwner = lifecycleOwner,
+                    facing = facing,
+                    targetRotation = targetRotation,
+                    plan = config,
+                )
+                _uiState.update {
+                    it.copy(isBinding = false, bindError = null, activePlan = plan)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBinding = false,
+                        bindError = "Could not open the ${facing.name.lowercase()} camera for video. " +
+                            "It may be in use by another app.",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Switches BACK <-> FRONT (mode-aware: video rebinds the video session). */
     fun flipCamera(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
         val nextFacing = if (_uiState.value.facing == CameraLensFacing.BACK) {
             CameraLensFacing.FRONT
         } else {
             CameraLensFacing.BACK
+        }
+        if (_uiState.value.screenMode == CameraScreenMode.VIDEO) {
+            _uiState.update { it.copy(facing = nextFacing, activeLens = null, errorMessage = null) }
+            bindVideoInternal(lifecycleOwner, targetRotation)
+            return
         }
         val options = lensOptionsFor(latestProfile, nextFacing)
         _uiState.update {
@@ -354,12 +492,46 @@ class CameraViewModel @Inject constructor(
         cameraController.setExposureCompensationIndex(index)
     }
 
+    /** Records the RECORD_AUDIO grant state (video audio on/off). */
+    fun setAudioPermissionGranted(granted: Boolean) {
+        _uiState.update { it.copy(audioPermissionGranted = granted) }
+    }
+
     /**
-     * Shutter press: computes a fresh plan for the active camera, captures
-     * `plan.burstFrameCount` JPEGs (1 in MVP — the Vulkan burst gate stays
-     * inert until the v2 profiler), and persists each via [MediaStoreWriter]
-     * (Ultra HDR bytes verbatim when the plan selects JPEG_R). Extra presses
-     * while a capture is in flight are ignored.
+     * Record button: starts recording (with audio iff permission granted)
+     * or stops the in-flight recording. VIDEO mode only.
+     */
+    fun toggleRecording() {
+        if (_uiState.value.screenMode != CameraScreenMode.VIDEO) return
+        if (cameraController.isRecording.value) {
+            cameraController.stopRecording()
+            return
+        }
+        val audioEnabled = _uiState.value.audioPermissionGranted
+        _uiState.update { it.copy(errorMessage = null, noticeMessage = null) }
+        viewModelScope.launch {
+            try {
+                cameraController.startRecording(audioEnabled = audioEnabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CameraVideoException) {
+                _uiState.update {
+                    it.copy(errorMessage = e.message ?: "Could not start recording.")
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(errorMessage = "Could not start recording. See logcat (OmniCamCamera).")
+                }
+            }
+        }
+    }
+
+    /**
+     * Shutter press (PHOTO): computes a fresh plan for the active camera,
+     * captures `plan.burstFrameCount` JPEGs (1 in MVP — the Vulkan burst
+     * gate stays inert until the v2 profiler), and persists each via
+     * [MediaStoreWriter] (Ultra HDR bytes verbatim when the plan selects
+     * JPEG_R). Extra presses while a capture is in flight are ignored.
      */
     fun takePhoto() {
         if (_uiState.value.isCapturing) return
@@ -476,6 +648,20 @@ class CameraViewModel @Inject constructor(
         val profile = latestProfile ?: return null
         val camera = activeCameraProfile() ?: return null
         return computePlan(profile, camera)
+    }
+
+    /** VIDEO-mode plan for the currently active camera, if one can be built. */
+    private fun computeVideoPlan(): CapturePlan? {
+        val profile = latestProfile ?: return null
+        val camera = activeCameraProfile() ?: return null
+        return SettingsEngine.computeCapturePlan(
+            profile = profile,
+            camera = camera,
+            scene = NEUTRAL_SCENE,
+            thermal = ThermalState(),
+            memory = MemoryState(),
+            mode = CaptureMode.VIDEO,
+        )
     }
 
     private fun computePlanForActive(
