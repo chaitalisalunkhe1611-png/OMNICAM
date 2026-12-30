@@ -16,6 +16,12 @@ import org.omnicam.ui.di.IoDispatcher
 import org.omnicam.ui.flavor.FlavorInfo
 import javax.inject.Inject
 
+/**
+ * App-level ViewModel for the M5 skeleton period (becomes `CameraViewModel`
+ * when the camera screen lands in M6). Owns cold-start routing: a valid
+ * cached profile skips scanning straight to HOME; otherwise the scanning
+ * screen runs the audit + storage probe via the repository.
+ */
 @HiltViewModel
 class SkeletonViewModel @Inject constructor(
     flavorInfo: FlavorInfo,
@@ -26,6 +32,28 @@ class SkeletonViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(SkeletonUiState(flavor = flavorInfo))
     val uiState: StateFlow<SkeletonUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch(ioDispatcher) {
+            profilerRepository.buildPhaseFlow.collect { phase ->
+                _uiState.update { it.copy(buildPhase = phase) }
+            }
+        }
+        viewModelScope.launch(ioDispatcher) {
+            val cached = runCatching { profilerRepository.cachedProfileIfValid() }.getOrNull()
+            _uiState.update { state ->
+                if (cached != null) {
+                    state.copy(
+                        profile = cached,
+                        screen = AppScreen.HOME,
+                        startResolved = true,
+                    )
+                } else {
+                    state.copy(startResolved = true)
+                }
+            }
+        }
+    }
 
     /** Reads OS facts off the main thread; a failed read leaves the UI usable. */
     fun loadEnvironment() {
@@ -41,14 +69,20 @@ class SkeletonViewModel @Inject constructor(
     /**
      * Loads the device profile through the repository (M3): a valid cached
      * profile returns almost instantly; otherwise the audit + storage probe
-     * run and the merged result is cached for the next launch. Failures show
-     * an honest error line instead of crashing.
+     * run and the merged result is cached for the next launch. Duplicate
+     * triggers (recomposition, rotation) are ignored while a load is running
+     * or a profile is already present (unless [forceRefresh]).
      */
-    fun loadDeviceProfile() {
-        _uiState.update { it.copy(isProfiling = true, profileError = null) }
+    fun loadDeviceProfile(forceRefresh: Boolean = false) {
+        val state = _uiState.value
+        if (state.isProfiling) return
+        if (!forceRefresh && state.profile != null) return
+        _uiState.update {
+            it.copy(isProfiling = true, profileError = null, pendingForceRefresh = false)
+        }
         viewModelScope.launch(ioDispatcher) {
             try {
-                val profile = profilerRepository.loadProfile()
+                val profile = profilerRepository.loadProfile(forceRefresh = forceRefresh)
                 _uiState.update { it.copy(profile = profile, isProfiling = false) }
             } catch (e: CancellationException) {
                 throw e
@@ -60,6 +94,37 @@ class SkeletonViewModel @Inject constructor(
                     )
                 }
             }
+        }
+    }
+
+    /** Leaves the scanning screen for HOME (summary tap or 1.5 s auto-advance). */
+    fun onScanningFinished() {
+        _uiState.update { state ->
+            if (state.screen == AppScreen.SCANNING) {
+                state.copy(screen = AppScreen.HOME)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun openDiagnostics() {
+        _uiState.update { it.copy(screen = AppScreen.DIAGNOSTICS) }
+    }
+
+    fun closeDiagnostics() {
+        _uiState.update { it.copy(screen = AppScreen.HOME) }
+    }
+
+    /** "Re-Benchmark Device": replays the scanning flow with a forced refresh. */
+    fun requestRebenchmark() {
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.SCANNING,
+                pendingForceRefresh = true,
+                profile = null,
+                profileError = null,
+            )
         }
     }
 

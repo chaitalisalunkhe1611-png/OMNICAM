@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -45,6 +46,8 @@ import org.omnicam.ui.theme.OmniCamTheme
 fun SkeletonScreen(
     uiState: SkeletonUiState,
     onRequestCameraPermission: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
+    onRebenchmark: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -170,6 +173,32 @@ fun SkeletonScreen(
                                 Text("Grant camera access")
                             }
                         }
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Diagnostics",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = "Full hardware report for every audited camera, with JSON export.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = onOpenDiagnostics) {
+                        Text("Camera Hardware Report")
+                    }
+                    OutlinedButton(onClick = onRebenchmark) {
+                        Text("Re-Benchmark Device")
                     }
                 }
             }
@@ -386,6 +415,8 @@ private fun SkeletonScreenPreview() {
                 ),
             ),
             onRequestCameraPermission = {},
+            onOpenDiagnostics = {},
+            onRebenchmark = {},
         )
     }
 }

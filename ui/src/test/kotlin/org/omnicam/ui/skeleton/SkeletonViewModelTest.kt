@@ -19,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.omnicam.profiler.DeviceEnvironmentProvider
+import org.omnicam.profiler.DeviceProfileBuildPhase
 import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceEnvironment
@@ -52,12 +53,18 @@ class SkeletonViewModelTest {
     }
 
     private class FakeRepository(
-        private val result: DeviceProfile?,
+        private val loadResult: DeviceProfile?,
+        private val cachedResult: DeviceProfile? = loadResult,
+        phase: DeviceProfileBuildPhase = DeviceProfileBuildPhase.IDLE,
     ) : DeviceProfilerRepository {
-        override val profileFlow: StateFlow<DeviceProfile?> = MutableStateFlow(result)
+        override val profileFlow: StateFlow<DeviceProfile?> = MutableStateFlow(loadResult)
+        override val buildPhaseFlow: StateFlow<DeviceProfileBuildPhase> =
+            MutableStateFlow(phase)
+
+        override suspend fun cachedProfileIfValid(): DeviceProfile? = cachedResult
 
         override suspend fun loadProfile(forceRefresh: Boolean): DeviceProfile =
-            result ?: throw IllegalStateException("repository failure")
+            loadResult ?: throw IllegalStateException("repository failure")
 
         override suspend fun refresh(): DeviceProfile = loadProfile(forceRefresh = true)
     }
@@ -111,13 +118,50 @@ class SkeletonViewModelTest {
     )
 
     @Test
-    fun `initial state has no environment and is not loading`() = runTest(testDispatcher.scheduler) {
+    fun `initial state is unresolved scanning with no profile`() {
         val state = viewModel().uiState.value
-        assertNull(state.environment)
-        assertFalse(state.isLoadingEnvironment)
-        assertFalse(state.cameraPermissionGranted)
+        assertEquals(AppScreen.SCANNING, state.screen)
+        assertFalse(state.startResolved)
         assertNull(state.profile)
         assertFalse(state.isProfiling)
+    }
+
+    @Test
+    fun `valid cache on startup lands on home with profile`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel()
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state.startResolved)
+        assertEquals(AppScreen.HOME, state.screen)
+        assertEquals(sampleProfile(), state.profile)
+    }
+
+    @Test
+    fun `missing cache stays on scanning after resolution`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel(repository = FakeRepository(null, cachedResult = null))
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state.startResolved)
+        assertEquals(AppScreen.SCANNING, state.screen)
+        assertNull(state.profile)
+    }
+
+    @Test
+    fun `build phase flows into ui state`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel(
+            repository = FakeRepository(
+                loadResult = sampleProfile(),
+                phase = DeviceProfileBuildPhase.TESTING_STORAGE,
+            ),
+        )
+        advanceUntilIdle()
+
+        assertEquals(
+            DeviceProfileBuildPhase.TESTING_STORAGE,
+            viewModel.uiState.value.buildPhase,
+        )
     }
 
     @Test
@@ -155,8 +199,22 @@ class SkeletonViewModelTest {
     }
 
     @Test
+    fun `loadDeviceProfile force refresh bypasses loaded profile guard`() =
+        runTest(testDispatcher.scheduler) {
+            val viewModel = viewModel()
+            advanceUntilIdle()
+            assertEquals(sampleProfile(), viewModel.uiState.value.profile)
+
+            viewModel.loadDeviceProfile(forceRefresh = true)
+            advanceUntilIdle()
+
+            assertEquals(sampleProfile(), viewModel.uiState.value.profile)
+            assertFalse(viewModel.uiState.value.isProfiling)
+        }
+
+    @Test
     fun `loadDeviceProfile failure leaves screen usable`() = runTest(testDispatcher.scheduler) {
-        val viewModel = viewModel(repository = FakeRepository(null))
+        val viewModel = viewModel(repository = FakeRepository(null, cachedResult = null))
         viewModel.loadDeviceProfile()
         advanceUntilIdle()
 
@@ -164,6 +222,46 @@ class SkeletonViewModelTest {
         assertNull(state.profile)
         assertFalse(state.isProfiling)
         assertNotNull(state.profileError)
+    }
+
+    @Test
+    fun `diagnostics navigation toggles screen`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel()
+        advanceUntilIdle()
+
+        viewModel.openDiagnostics()
+        assertEquals(AppScreen.DIAGNOSTICS, viewModel.uiState.value.screen)
+
+        viewModel.closeDiagnostics()
+        assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
+    }
+
+    @Test
+    fun `requestRebenchmark returns to scanning with pending refresh`() =
+        runTest(testDispatcher.scheduler) {
+            val viewModel = viewModel()
+            advanceUntilIdle()
+            assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
+
+            viewModel.requestRebenchmark()
+
+            val state = viewModel.uiState.value
+            assertEquals(AppScreen.SCANNING, state.screen)
+            assertTrue(state.pendingForceRefresh)
+            assertNull(state.profile)
+        }
+
+    @Test
+    fun `scanning finished moves to home only from scanning`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel(repository = FakeRepository(null, cachedResult = null))
+        advanceUntilIdle()
+        assertEquals(AppScreen.SCANNING, viewModel.uiState.value.screen)
+
+        viewModel.onScanningFinished()
+        assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
+
+        viewModel.onScanningFinished()
+        assertEquals(AppScreen.HOME, viewModel.uiState.value.screen)
     }
 
     @Test

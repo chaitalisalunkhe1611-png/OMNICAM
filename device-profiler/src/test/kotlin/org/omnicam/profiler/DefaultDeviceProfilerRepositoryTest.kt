@@ -248,4 +248,64 @@ class DefaultDeviceProfilerRepositoryTest {
         )
         assertNull(repository.profileFlow.value)
     }
+
+    @Test
+    fun `cachedProfileIfValid returns the cached profile`() = runTest {
+        val cached = auditedProfile(tier = 3)
+        val profiler = FakeProfiler(auditedProfile())
+        val repository = repository(profiler, FakeCache(stored = cached), FakeBenchmark(900.0))
+
+        assertEquals(cached, repository.cachedProfileIfValid())
+        assertEquals(0, profiler.calls)
+    }
+
+    @Test
+    fun `cachedProfileIfValid rejects a stale fingerprint`() = runTest {
+        val repository = repository(
+            FakeProfiler(auditedProfile(fingerprint = "fp-B")),
+            FakeCache(stored = auditedProfile(fingerprint = "fp-A")),
+            FakeBenchmark(900.0),
+            fingerprint = "fp-B",
+        )
+
+        assertNull(repository.cachedProfileIfValid())
+    }
+
+    @Test
+    fun `cachedProfileIfValid returns null without a cache`() = runTest {
+        val repository = repository(
+            FakeProfiler(auditedProfile()),
+            FakeCache(),
+            FakeBenchmark(900.0),
+        )
+
+        assertNull(repository.cachedProfileIfValid())
+    }
+
+    @Test
+    fun `build phase reaches DONE after a fresh load`() = runTest {
+        val repository = repository(
+            FakeProfiler(auditedProfile()),
+            FakeCache(),
+            FakeBenchmark(900.0),
+        )
+
+        repository.loadProfile()
+
+        assertEquals(DeviceProfileBuildPhase.DONE, repository.buildPhaseFlow.value)
+    }
+
+    @Test
+    fun `build phase reaches DONE after a cache hit`() = runTest {
+        val repository = repository(
+            FakeProfiler(auditedProfile()),
+            FakeCache(stored = auditedProfile(tier = 3)),
+            FakeBenchmark(900.0),
+        )
+
+        repository.loadProfile()
+
+        assertEquals(DeviceProfileBuildPhase.DONE, repository.buildPhaseFlow.value)
+    }
 }
+

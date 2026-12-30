@@ -22,6 +22,7 @@ import javax.inject.Singleton
  * recomputes the tier with the real measurement, then atomically caches
  * the merged profile. When the storage probe fails, the stored value stays
  * `0.0` and the tier keeps its provisional (hardware-only) assignment.
+ * [buildPhaseFlow] tracks each stage for the M5 scanning UI.
  *
  * The primary constructor takes plain collaborators plus a camera-count
  * provider lambda so the merge policy is JVM-unit-testable; the `@Inject`
@@ -54,27 +55,33 @@ class DefaultDeviceProfilerRepository internal constructor(
     private val _profileFlow = MutableStateFlow<DeviceProfile?>(null)
     override val profileFlow: StateFlow<DeviceProfile?> = _profileFlow.asStateFlow()
 
+    private val _buildPhaseFlow =
+        MutableStateFlow(DeviceProfileBuildPhase.IDLE)
+    override val buildPhaseFlow: StateFlow<DeviceProfileBuildPhase> =
+        _buildPhaseFlow.asStateFlow()
+
+    override suspend fun cachedProfileIfValid(): DeviceProfile? =
+        withContext(Dispatchers.IO) {
+            val cached = runCatching { cache.load() }.getOrNull() ?: return@withContext null
+            if (isCacheValid(cached)) {
+                _profileFlow.value = cached
+                _buildPhaseFlow.value = DeviceProfileBuildPhase.DONE
+                cached
+            } else {
+                null
+            }
+        }
+
     override suspend fun loadProfile(forceRefresh: Boolean): DeviceProfile =
         withContext(Dispatchers.IO) {
             val startedNs = System.nanoTime()
-            val fingerprint = runCatching { environmentProvider.read().fingerprint }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?: Build.FINGERPRINT.orEmpty()
 
             val cached = if (forceRefresh) {
                 null
             } else {
                 runCatching { cache.load() }.getOrNull()
             }
-            if (
-                cached != null &&
-                DeviceProfileCachePolicy.isValid(
-                    cached = cached,
-                    currentFingerprint = fingerprint,
-                    currentCameraCount = currentCameraCountProvider(),
-                )
-            ) {
+            if (cached != null && isCacheValid(cached)) {
                 val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
                 Log.d(
                     TAG,
@@ -82,16 +89,22 @@ class DefaultDeviceProfilerRepository internal constructor(
                         "(${cached.cameras.size} cameras, tier ${cached.deviceTier})."
                 )
                 _profileFlow.value = cached
+                _buildPhaseFlow.value = DeviceProfileBuildPhase.DONE
                 return@withContext cached
             }
             if (!forceRefresh) {
                 Log.d(TAG, "No valid cached DeviceProfile; running fresh audit + storage probe.")
             }
 
+            _buildPhaseFlow.value = DeviceProfileBuildPhase.READING_SENSORS
             val audited = profiler.profile()
+
+            _buildPhaseFlow.value = DeviceProfileBuildPhase.TESTING_STORAGE
             val storageMBps = runCatching { storageBenchmark.measureWriteSpeedMBps() }
                 .getOrNull()
                 ?.takeIf { it > 0.0 }
+
+            _buildPhaseFlow.value = DeviceProfileBuildPhase.BUILDING_PROFILE
             val merged = audited.copy(
                 benchmarks = audited.benchmarks.copy(
                     storageWriteMBps = storageMBps ?: 0.0,
@@ -106,12 +119,26 @@ class DefaultDeviceProfilerRepository internal constructor(
             )
             runCatching { cache.save(merged) }
             _profileFlow.value = merged
+            _buildPhaseFlow.value = DeviceProfileBuildPhase.DONE
             val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
             Log.d(TAG, "Fresh DeviceProfile built in ${elapsedMs} ms and cached (tier ${merged.deviceTier}).")
             merged
         }
 
     override suspend fun refresh(): DeviceProfile = loadProfile(forceRefresh = true)
+
+    private fun isCacheValid(cached: DeviceProfile): Boolean =
+        DeviceProfileCachePolicy.isValid(
+            cached = cached,
+            currentFingerprint = currentFingerprint(),
+            currentCameraCount = currentCameraCountProvider(),
+        )
+
+    private fun currentFingerprint(): String =
+        runCatching { environmentProvider.read().fingerprint }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: Build.FINGERPRINT.orEmpty()
 
     private companion object {
         const val TAG = "OmniCamProfiler"

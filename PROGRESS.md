@@ -325,7 +325,72 @@ Verification target (DESIGN.md §9): 100% JVM unit tests pass across Tier 0–3 
 - No compile check possible in this sandbox (no JDK/Android SDK) — first Android
   Studio sync is the real build verification.
 
+## Milestone 5 — First-Launch Scanning UI & Diagnostics ✅ (code complete)
+
+Verification target (DESIGN.md §9): fresh install shows the scan animation, then
+lands on a report showing the real phone's specs.
+
+### What was built
+
+- **Navigation shell** (`OmniCamRoot` in `:ui`, replacing the M1 `SkeletonRoute`):
+  §6 graph slice — `SCANNING → HOME`, plus `DIAGNOSTICS` reachable from HOME and
+  back. Cold start checks the cache peek first: a valid cached profile skips
+  scanning straight to HOME; otherwise scanning runs the audit. Rotation-safe
+  (state lives in the ViewModel).
+- **`ScanningScreen`** (§6.1): charcoal layout, logo, large progress ring, and
+  step labels driven by *real* repository phases — new
+  `DeviceProfileBuildPhase` flow (`READING_SENSORS → TESTING_STORAGE →
+  BUILDING_PROFILE → DONE`) emitted by `DefaultDeviceProfilerRepository` at each
+  stage. On completion: summary card
+  ("Ready! Detected: Tier 2 (Mid-Range) • 3 Lenses • Ultra HDR • RAW…") with a
+  **Start Shooting** pill that auto-advances after 1.5 s or on tap. Audit failures
+  show an inline error + Retry instead of a crash.
+- **`DiagnosticsScreen`** (§6.5): tier badge card (device, API, RAM, MPC, storage
+  write MB/s, MemoryLimiter flag, fingerprint, profiled-at), expandable per-camera
+  cards (hardware level, physical IDs, 35mm-eq focal, RAW + stall, manual/Ultra HDR/
+  OIS/stab/HW-LLB/10-bit flags, ISO/exposure/zoom ranges, max sizes, FPS, extensions,
+  applied quirks), and an honest **"Why is a feature unavailable?"** section whose
+  bullet list is derived from the profile by the pure, unit-tested
+  `unavailableReasons()` (OEM-hidden lenses, LEGACY manual/RAW limits, missing RAW,
+  extensions, Ultra HDR, 10-bit HLG, HW Low Light Boost, manual sensing).
+- **JSON export**: "Export JSON" serializes the profile and shares it via the
+  system share sheet (`FileProvider` over `cacheDir/shared`, authority
+  `${applicationId}.fileprovider`, added to the manifest + `file_paths.xml`).
+  **Re-Benchmark Device** replays the scanning flow with a forced refresh.
+  Both buttons also live on the HOME skeleton screen card.
+- **Tests** (16 new): repository cache-peek + phase completion (5), ViewModel
+  routing — cache-hit lands HOME, cache-miss stays SCANNING, phase mirroring,
+  diagnostics navigation, re-benchmark pending flag (+7 net), and the
+  unavailable-reasons matrix (4).
+
+### Try it on a fresh install
+
+1. **Clear app data** (or uninstall/reinstall) the `fossDebug` build, then launch:
+   you should see "Scanning your camera…" with the ring and step labels cycling
+   through sensor reading → storage testing → profile building (a few seconds),
+   then the "Ready! Detected: Tier …" summary and auto-advance after 1.5 s.
+2. Relaunch: scanning is skipped (cache hit) and you land straight on HOME.
+3. From HOME tap **Camera Hardware Report**: verify tier/RAM/MPC/storage match
+   your phone, expand a camera card, read the "Why is a feature unavailable?"
+   bullets, tap **Export JSON** and confirm the share sheet offers the
+   `omnicam_device_profile.json` attachment.
+4. Tap **Re-Benchmark Device**: scanning replays with forced refresh and HOME
+   shows the rebuilt profile. Rotate at any point — state survives.
+5. `./gradlew testFossDebugUnitTest` for the unit suites.
+
+### Known limits of M5
+
+- HOME is still the M1 skeleton screen (environment + audit summary cards);
+  the real `CameraScreen` viewfinder lands in M6, so "Start Shooting" currently
+  leads to the skeleton placeholder.
+- The summary highlights (Ultra HDR / RAW / Night mode / 10-bit HLG) derive only
+  from profile flags; lens-pill labels arrive with the M7 lens switcher.
+- No Settings screen yet (§6.4) — flavor/version/license rows come with it;
+  Re-Benchmark and the report are reachable from HOME/diagnostics meanwhile.
+- No compile check possible in this sandbox (no JDK/Android SDK) — first Android
+  Studio sync is the real build verification.
+
 ### Next
 
-M5 — First-Launch Scanning UI & Diagnostics (`ScanningScreen` onboarding +
-`DiagnosticsScreen` hardware report + JSON export).
+M6 — CameraX 1.7 Viewfinder & Auto Photo (`CameraXViewfinder`, tap-to-focus,
+pinch-to-zoom, Auto JPEG capture, `:storage` MediaStore save).
