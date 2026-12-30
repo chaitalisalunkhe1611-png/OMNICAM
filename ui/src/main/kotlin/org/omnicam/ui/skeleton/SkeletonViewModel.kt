@@ -10,8 +10,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import org.omnicam.profiler.DeviceCapabilityProfiler
 import org.omnicam.profiler.DeviceEnvironmentProvider
+import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.ui.di.IoDispatcher
 import org.omnicam.ui.flavor.FlavorInfo
 import javax.inject.Inject
@@ -20,7 +20,7 @@ import javax.inject.Inject
 class SkeletonViewModel @Inject constructor(
     flavorInfo: FlavorInfo,
     private val environmentProvider: DeviceEnvironmentProvider,
-    private val capabilityProfiler: DeviceCapabilityProfiler,
+    private val profilerRepository: DeviceProfilerRepository,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
@@ -39,15 +39,16 @@ class SkeletonViewModel @Inject constructor(
     }
 
     /**
-     * Runs the M2 CameraCharacteristics audit on IO. The profiler is designed
-     * to never throw; if it somehow does, the screen shows an honest error
-     * instead of crashing.
+     * Loads the device profile through the repository (M3): a valid cached
+     * profile returns almost instantly; otherwise the audit + storage probe
+     * run and the merged result is cached for the next launch. Failures show
+     * an honest error line instead of crashing.
      */
     fun loadDeviceProfile() {
         _uiState.update { it.copy(isProfiling = true, profileError = null) }
         viewModelScope.launch(ioDispatcher) {
             try {
-                val profile = capabilityProfiler.profile()
+                val profile = profilerRepository.loadProfile()
                 _uiState.update { it.copy(profile = profile, isProfiling = false) }
             } catch (e: CancellationException) {
                 throw e

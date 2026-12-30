@@ -3,6 +3,8 @@ package org.omnicam.ui.skeleton
 import app.cash.turbine.test
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -16,8 +18,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import org.omnicam.profiler.DeviceCapabilityProfiler
 import org.omnicam.profiler.DeviceEnvironmentProvider
+import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceEnvironment
 import org.omnicam.profiler.model.DeviceProfile
@@ -49,11 +51,15 @@ class SkeletonViewModelTest {
             environment ?: throw IllegalStateException("provider failure")
     }
 
-    private class FakeProfiler(
+    private class FakeRepository(
         private val result: DeviceProfile?,
-    ) : DeviceCapabilityProfiler {
-        override suspend fun profile(): DeviceProfile =
-            result ?: throw IllegalStateException("profiler failure")
+    ) : DeviceProfilerRepository {
+        override val profileFlow: StateFlow<DeviceProfile?> = MutableStateFlow(result)
+
+        override suspend fun loadProfile(forceRefresh: Boolean): DeviceProfile =
+            result ?: throw IllegalStateException("repository failure")
+
+        override suspend fun refresh(): DeviceProfile = loadProfile(forceRefresh = true)
     }
 
     private fun sampleEnvironment() = DeviceEnvironment(
@@ -91,7 +97,7 @@ class SkeletonViewModelTest {
 
     private fun viewModel(
         provider: DeviceEnvironmentProvider = FakeProvider(sampleEnvironment()),
-        profiler: DeviceCapabilityProfiler = FakeProfiler(sampleProfile()),
+        repository: DeviceProfilerRepository = FakeRepository(sampleProfile()),
     ) = SkeletonViewModel(
         flavorInfo = FlavorInfo(
             id = "foss",
@@ -100,7 +106,7 @@ class SkeletonViewModelTest {
             internetPermissionAllowed = false,
         ),
         environmentProvider = provider,
-        capabilityProfiler = profiler,
+        profilerRepository = repository,
         ioDispatcher = testDispatcher,
     )
 
@@ -150,7 +156,7 @@ class SkeletonViewModelTest {
 
     @Test
     fun `loadDeviceProfile failure leaves screen usable`() = runTest(testDispatcher.scheduler) {
-        val viewModel = viewModel(profiler = FakeProfiler(null))
+        val viewModel = viewModel(repository = FakeRepository(null))
         viewModel.loadDeviceProfile()
         advanceUntilIdle()
 

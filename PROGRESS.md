@@ -204,7 +204,68 @@ benchmark and the on-disk JSON cache are M3, the quirks DB is M4.
   Android Studio sync is the real build verification; if it reports an unresolved
   Camera2/CameraX symbol, paste the error back and I'll adjust.
 
+## Milestone 3 — Storage Benchmark & JSON Cache ✅ (code complete)
+
+Verification target (DESIGN.md §9): first run benchmarks & caches; second run loads
+in < 20 ms.
+
+### What was built
+
+- **Storage write probe** (`StorageBenchmark` + `AndroidStorageBenchmark`): writes a
+  32 MiB file in 1 MiB chunks through a `FileChannel` in `cacheDir`, calls
+  `channel.force(true)` (so cheap eMMC reports honestly instead of page-cache speed),
+  stops the timer, deletes the probe file, records `storageWriteMBps` (MiB/s). Any
+  failure returns null and is logged — the tier then keeps its provisional value.
+- **Atomic JSON cache** (`DeviceProfileCache` + `FileDeviceProfileCache`): pretty JSON
+  in `filesDir/omnicam_device_profile.json`, written to a temp file in the same
+  directory, flushed + `force(true)`, then renamed over the target — a crash mid-write
+  can never leave a truncated cache. Corrupt/missing files load as a clean miss.
+- **Invalidation policy** (`DeviceProfileCachePolicy`, pure + tested): cache is valid
+  only when `buildFingerprint` matches, `schemaVersion` is current, and the camera
+  count matches the live `CameraManager` ID list (DESIGN.md §3 triggers 1–3). Manual
+  "Re-Benchmark Device" (trigger 4) bypasses via `refresh()` — its Settings UI lands in M5.
+- **`DeviceProfilerRepository`** (`profileFlow` per §2): cache-first loading.
+  Hit → returns immediately (logcat shows `Loaded cached DeviceProfile in N ms`).
+  Miss → M2 audit + storage probe → merged profile with the **final tier** computed
+  from the real storage measurement → atomically cached. `SkeletonViewModel` now goes
+  through the repository, so the skeleton screen works unchanged on later launches.
+- **Tests** (23 new): probe math, policy invalidation matrix, real file round-trip /
+  corrupt-file / overwrite / clear against a temp directory, and repository behavior
+  (miss merges + saves, hit skips audit, fingerprint/count invalidation, force refresh,
+  failed-probe provisional tier, slow-storage tier downgrade). `:device-profiler` unit
+  tests now return default values for Android stubs so log calls don't abort JVM tests.
+- Also fixed while here: `ProfilerModule` had lost two imports in M2 (the capability
+  profiler binds referenced unimported types); the module was rewritten complete with
+  the three new bindings (benchmark, cache, repository).
+
+### Try it on your phone / in Android Studio
+
+1. Sync + run `fossDebug` on a real phone. First launch: the audit card fills in after
+   the audit + ~0.5 s storage probe. In logcat (`adb logcat -s OmniCamProfiler`) look
+   for `Storage write probe: 33554432 bytes in N ms = X MiB/s` then
+   `Fresh DeviceProfile built in N ms and cached`.
+2. Force-stop and relaunch the app: the card should appear almost instantly and logcat
+   should show `Loaded cached DeviceProfile in N ms` (expect well under 20 ms).
+3. Inspect the cache file: `adb exec-out run-as org.omnicam.dev sh -c 'cat files/omnicam_device_profile.json'`
+   (debug builds only) — `storageWriteMBps` and the final `deviceTier` are persisted.
+   To re-benchmark manually, clear app data (first-launch path) — Settings UI arrives in M5.
+4. OTA/fingerprint simulation isn't practical on a personal phone; the invalidation
+   rules are covered by unit tests. Run `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M3
+
+- The probe measures one sequential write through the page cache + fsync; values are
+  comparable across launches on the same device but are not a laboratory-grade
+  benchmark (by design — §3 budget is ~500 ms).
+- Tier thresholds compare the probe's MiB/s against the §4 MB/s numbers as-is
+  (~5% unit difference; immaterial at these bands).
+- Cache correctness relies on the fingerprint/count checks; a HAL that changes camera
+  *capabilities* without changing count or fingerprint keeps the old profile until a
+  manual re-benchmark (M5) — accepted per §3.
+- No compile check possible in this sandbox (no JDK/Android SDK) — first Android
+  Studio sync is the real build verification.
+
 ### Next
 
-M3 — Storage Benchmark & JSON Cache (32 MiB `FileChannel` write probe + atomic JSON
-cache + fingerprint invalidation).
+M4 — Quirks DB & Settings Engine (`device_quirks.json` loader + pure-Kotlin
+`SettingsEngine` rule matrix).

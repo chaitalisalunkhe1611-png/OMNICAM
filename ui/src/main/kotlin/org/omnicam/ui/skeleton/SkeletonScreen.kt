@@ -263,7 +263,7 @@ private fun CameraAuditCard(uiState: SkeletonUiState) {
                 else -> {
                     Text(
                         text = "${profile.cameras.size} camera(s) detected · " +
-                            "complete JSON is in logcat (OmniCamProfiler)",
+                            "complete JSON is in logcat (OmniCamProfiler) · cached to omnicam_device_profile.json",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
