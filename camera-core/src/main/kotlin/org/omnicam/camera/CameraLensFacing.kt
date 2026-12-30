@@ -2,6 +2,7 @@ package org.omnicam.camera
 
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.LensFacing
+import org.omnicam.profiler.model.LensFacing as ProfileLensFacing
 
 /**
  * Domain lens-facing classification, decoupled from CameraX types so upper layers
@@ -32,4 +33,18 @@ fun lensFacingFromCameraX(value: Int): CameraLensFacing = when (value) {
     LensFacing.FRONT -> CameraLensFacing.FRONT
     LensFacing.EXTERNAL -> CameraLensFacing.EXTERNAL
     else -> CameraLensFacing.BACK
+}
+
+/** Maps the persisted profiler facing (M2) onto the camera-core domain enum. */
+fun ProfileLensFacing.toCameraLensFacing(): CameraLensFacing = when (this) {
+    ProfileLensFacing.BACK -> CameraLensFacing.BACK
+    ProfileLensFacing.FRONT -> CameraLensFacing.FRONT
+    ProfileLensFacing.EXTERNAL -> CameraLensFacing.EXTERNAL
+}
+
+/** Maps the camera-core domain enum back onto the persisted profiler facing. */
+fun CameraLensFacing.toProfileLensFacing(): ProfileLensFacing = when (this) {
+    CameraLensFacing.BACK -> ProfileLensFacing.BACK
+    CameraLensFacing.FRONT -> ProfileLensFacing.FRONT
+    CameraLensFacing.EXTERNAL -> ProfileLensFacing.EXTERNAL
 }

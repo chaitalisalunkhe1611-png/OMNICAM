@@ -3,12 +3,14 @@ package org.omnicam.ui.skeleton
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.omnicam.profiler.DeviceCapabilityProfiler
 import org.omnicam.profiler.DeviceEnvironmentProvider
 import org.omnicam.ui.di.IoDispatcher
 import org.omnicam.ui.flavor.FlavorInfo
@@ -18,6 +20,7 @@ import javax.inject.Inject
 class SkeletonViewModel @Inject constructor(
     flavorInfo: FlavorInfo,
     private val environmentProvider: DeviceEnvironmentProvider,
+    private val capabilityProfiler: DeviceCapabilityProfiler,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
@@ -31,6 +34,30 @@ class SkeletonViewModel @Inject constructor(
             val environment = runCatching { environmentProvider.read() }.getOrNull()
             _uiState.update {
                 it.copy(environment = environment, isLoadingEnvironment = false)
+            }
+        }
+    }
+
+    /**
+     * Runs the M2 CameraCharacteristics audit on IO. The profiler is designed
+     * to never throw; if it somehow does, the screen shows an honest error
+     * instead of crashing.
+     */
+    fun loadDeviceProfile() {
+        _uiState.update { it.copy(isProfiling = true, profileError = null) }
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val profile = capabilityProfiler.profile()
+                _uiState.update { it.copy(profile = profile, isProfiling = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isProfiling = false,
+                        profileError = "Camera audit failed. Details are in logcat (OmniCamProfiler).",
+                    )
+                }
             }
         }
     }

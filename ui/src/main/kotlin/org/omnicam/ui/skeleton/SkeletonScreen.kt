@@ -27,7 +27,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceEnvironment
+import org.omnicam.profiler.model.DeviceProfile
+import org.omnicam.profiler.model.HardwareLevel
+import org.omnicam.profiler.model.LensFacing
+import org.omnicam.profiler.model.LensLabel
+import org.omnicam.profiler.model.OemExtension
+import org.omnicam.profiler.model.ProfileMath
+import org.omnicam.profiler.model.RawFormat
+import org.omnicam.profiler.model.SystemInfo
 import org.omnicam.ui.flavor.FlavorInfo
 import org.omnicam.ui.theme.OmniCamTheme
 
@@ -64,7 +73,7 @@ fun SkeletonScreen(
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                text = "Milestone 1 · Project Skeleton & Flavors",
+                text = "Milestones 1–2 · Skeleton & Hardware Profiler",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -125,6 +134,8 @@ fun SkeletonScreen(
                 }
             }
 
+            CameraAuditCard(uiState = uiState)
+
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -146,7 +157,7 @@ fun SkeletonScreen(
                         }
                         uiState.cameraPermissionGranted -> {
                             Text(
-                                text = "Granted. Ready for the CameraX hardware profiler in M2.",
+                                text = "Granted. The capability audit above works with or without this permission.",
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }
@@ -192,6 +203,112 @@ fun SkeletonScreen(
     }
 }
 
+
+/** M2 hardware-audit results: tier badge plus one block per audited camera ID. */
+@Composable
+private fun CameraAuditCard(uiState: SkeletonUiState) {
+    val profile = uiState.profile
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Camera audit",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                if (profile != null) {
+                    Text(
+                        text = "Tier ${profile.deviceTier} · ${ProfileMath.tierLabel(profile.deviceTier)}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            when {
+                uiState.isProfiling -> {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = "Reading camera capabilities…",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                uiState.profileError != null -> {
+                    Text(
+                        text = uiState.profileError,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                profile == null -> {
+                    Text(
+                        text = "Audit has not run yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                profile.cameras.isEmpty() -> {
+                    Text(
+                        text = "No cameras were reported by CameraManager on this device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                else -> {
+                    Text(
+                        text = "${profile.cameras.size} camera(s) detected · " +
+                            "complete JSON is in logcat (OmniCamProfiler)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    profile.cameras.forEach { camera ->
+                        CameraProfileRows(camera)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraProfileRows(camera: CameraSensorProfile) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = "Camera ${camera.id} · ${camera.facing} · ${camera.lensLabel}",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        InfoLine(
+            "Hardware level",
+            camera.hardwareLevel.name + if (camera.isLogical) " (logical)" else "",
+        )
+        InfoLine("Focal length (35mm eq)", "${camera.focalLength35mmEq} mm")
+        InfoLine(
+            "RAW",
+            if (camera.supportsRaw) camera.preferredRawFormat.name else "Not supported",
+        )
+        InfoLine("Manual sensor", yesNo(camera.supportsManualSensor))
+        InfoLine("Ultra HDR (JPEG_R)", yesNo(camera.supportsUltraHdr))
+        InfoLine(
+            "OIS / HW Low-Light Boost",
+            "${yesNo(camera.supportsOis)} / ${yesNo(camera.supportsHardwareLlb)}",
+        )
+        InfoLine("Max JPEG", camera.maxJpegResolution ?: "—")
+        InfoLine(
+            "Extensions",
+            camera.extensions.joinToString(", ") { it.name }.ifEmpty { "None" },
+        )
+    }
+}
+
+private fun yesNo(supported: Boolean): String = if (supported) "Supported" else "—"
+
 @Composable
 private fun InfoLine(label: String, value: String) {
     Row(
@@ -233,6 +350,40 @@ private fun SkeletonScreenPreview() {
                     hasCameraHardware = true,
                 ),
                 cameraPermissionGranted = true,
+                profile = DeviceProfile(
+                    buildFingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
+                    profiledAtEpochMs = 0L,
+                    deviceTier = 2,
+                    system = SystemInfo(
+                        apiLevel = 36,
+                        mediaPerformanceClass = 35,
+                        totalRamMb = 12288,
+                        isLowRamDevice = false,
+                    ),
+                    cameras = listOf(
+                        CameraSensorProfile(
+                            id = "0",
+                            facing = LensFacing.BACK,
+                            hardwareLevel = HardwareLevel.LEVEL_3,
+                            focalLength35mmEq = 24.0,
+                            lensLabel = LensLabel.WIDE,
+                            supportsManualSensor = true,
+                            supportsRaw = true,
+                            preferredRawFormat = RawFormat.RAW10,
+                            supportsUltraHdr = true,
+                            supportsOis = true,
+                            maxJpegResolution = "4080x3060",
+                            extensions = listOf(OemExtension.AUTO, OemExtension.NIGHT),
+                        ),
+                        CameraSensorProfile(
+                            id = "1",
+                            facing = LensFacing.FRONT,
+                            hardwareLevel = HardwareLevel.FULL,
+                            focalLength35mmEq = 24.0,
+                            lensLabel = LensLabel.FRONT,
+                        ),
+                    ),
+                ),
             ),
             onRequestCameraPermission = {},
         )

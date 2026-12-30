@@ -11,12 +11,20 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.omnicam.profiler.DeviceCapabilityProfiler
 import org.omnicam.profiler.DeviceEnvironmentProvider
+import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceEnvironment
+import org.omnicam.profiler.model.DeviceProfile
+import org.omnicam.profiler.model.HardwareLevel
+import org.omnicam.profiler.model.LensFacing
+import org.omnicam.profiler.model.LensLabel
+import org.omnicam.profiler.model.SystemInfo
 import org.omnicam.ui.flavor.FlavorInfo
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -41,6 +49,13 @@ class SkeletonViewModelTest {
             environment ?: throw IllegalStateException("provider failure")
     }
 
+    private class FakeProfiler(
+        private val result: DeviceProfile?,
+    ) : DeviceCapabilityProfiler {
+        override suspend fun profile(): DeviceProfile =
+            result ?: throw IllegalStateException("profiler failure")
+    }
+
     private fun sampleEnvironment() = DeviceEnvironment(
         fingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
         manufacturer = "Google",
@@ -53,17 +68,41 @@ class SkeletonViewModelTest {
         hasCameraHardware = true,
     )
 
-    private fun viewModel(provider: DeviceEnvironmentProvider = FakeProvider(sampleEnvironment())) =
-        SkeletonViewModel(
-            flavorInfo = FlavorInfo(
-                id = "foss",
-                displayName = "FOSS",
-                lowLightBoostAvailable = false,
-                internetPermissionAllowed = false,
+    private fun sampleProfile() = DeviceProfile(
+        buildFingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
+        profiledAtEpochMs = 1_700_000_000_000L,
+        deviceTier = 3,
+        system = SystemInfo(
+            apiLevel = 36,
+            mediaPerformanceClass = 35,
+            totalRamMb = 12288,
+            isLowRamDevice = false,
+        ),
+        cameras = listOf(
+            CameraSensorProfile(
+                id = "0",
+                facing = LensFacing.BACK,
+                hardwareLevel = HardwareLevel.LEVEL_3,
+                focalLength35mmEq = 24.0,
+                lensLabel = LensLabel.WIDE,
             ),
-            environmentProvider = provider,
-            ioDispatcher = testDispatcher,
-        )
+        ),
+    )
+
+    private fun viewModel(
+        provider: DeviceEnvironmentProvider = FakeProvider(sampleEnvironment()),
+        profiler: DeviceCapabilityProfiler = FakeProfiler(sampleProfile()),
+    ) = SkeletonViewModel(
+        flavorInfo = FlavorInfo(
+            id = "foss",
+            displayName = "FOSS",
+            lowLightBoostAvailable = false,
+            internetPermissionAllowed = false,
+        ),
+        environmentProvider = provider,
+        capabilityProfiler = profiler,
+        ioDispatcher = testDispatcher,
+    )
 
     @Test
     fun `initial state has no environment and is not loading`() = runTest(testDispatcher.scheduler) {
@@ -71,6 +110,8 @@ class SkeletonViewModelTest {
         assertNull(state.environment)
         assertFalse(state.isLoadingEnvironment)
         assertFalse(state.cameraPermissionGranted)
+        assertNull(state.profile)
+        assertFalse(state.isProfiling)
     }
 
     @Test
@@ -93,6 +134,30 @@ class SkeletonViewModelTest {
         val state = viewModel.uiState.value
         assertNull(state.environment)
         assertFalse(state.isLoadingEnvironment)
+    }
+
+    @Test
+    fun `loadDeviceProfile populates camera audit`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel()
+        viewModel.loadDeviceProfile()
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(sampleProfile(), state.profile)
+        assertFalse(state.isProfiling)
+        assertNull(state.profileError)
+    }
+
+    @Test
+    fun `loadDeviceProfile failure leaves screen usable`() = runTest(testDispatcher.scheduler) {
+        val viewModel = viewModel(profiler = FakeProfiler(null))
+        viewModel.loadDeviceProfile()
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertNull(state.profile)
+        assertFalse(state.isProfiling)
+        assertNotNull(state.profileError)
     }
 
     @Test

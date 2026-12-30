@@ -108,7 +108,103 @@ All dependencies are Apache-2.0 / BSD / otherwise free & open-source.
   domain types; feature code lands in their milestones (M2, M7, M9).
 - The crash sentinel only detects/logs a dangling probe in M1; blacklisting behavior is M11.
 
+## Milestone 2 — CameraCharacteristics Profiler ✅ (code complete)
+
+Verification target (DESIGN.md §9): unit tests pass; logcat prints the complete
+`DeviceProfile` JSON on a real phone. Scope boundary respected: the storage
+benchmark and the on-disk JSON cache are M3, the quirks DB is M4.
+
+### What was built
+
+- **`DeviceProfile` model** (`device-profiler/.../model/DeviceProfile.kt`) matching the
+  §3 JSON schema v1 field-for-field: `SystemInfo` (API level, MPC, RAM, low-RAM,
+  MemoryLimiter-kill flag), `BenchmarkResults`, and one `CameraSensorProfile` per
+  camera ID. `@Serializable` via the new `kotlin-serialization` Gradle plugin.
+- **Pure derivation logic** (`model/ProfileMath.kt`, `model/DeviceTierCalculator.kt`),
+  fully JVM-unit-tested:
+  - 35 mm-equivalent focal length from native focal length + sensor physical width.
+  - Lens labels (`UW`/`WIDE`/`TELE`/`MACRO`/`FRONT`) from facing, equivalent focal
+    length and minimum focus distance.
+  - Preferred RAW format precedence (RAW12 > RAW10 > RAW_SENSOR), largest advertised
+    size per format, distinct video FPS ceilings, HAL stall ns → ms conversion.
+  - Device tier 0–3 per §4 rules. The storage term is skipped while unmeasured
+    (M2 audits hardware only), so the M2 tier is provisional and M3 recomputes it.
+- **Android audit** (`AndroidDeviceCapabilityProfiler`): enumerates every camera ID
+  via `CameraManager` and reads the safe `CameraCharacteristics` keys from §3 —
+  hardware level, capabilities (manual sensor, RAW, 10-bit dynamic range, …),
+  physical IDs (logical detection), focal lengths/apertures, ISO/exposure ranges,
+  AE modes (incl. API 35+ Hardware Low Light Boost), stream-configuration sizes for
+  JPEG / JPEG_R / YUV / RAW10 / RAW12 / RAW_SENSOR with stall durations, zoom ratio
+  range (API 30+), video FPS ranges, OIS and preview-stabilization support — plus
+  OEM Extensions availability (AUTO/NIGHT/HDR/BOKEH/FACE_RETOUCH) via CameraX
+  `ExtensionsManager`. Every read is API-gated and `runCatching`-wrapped: a broken
+  HAL key, missing camera or failed Extensions init degrades to logged fallbacks,
+  never a crash. Remaining §3 keys without a schema field (sensor orientation,
+  apertures, flash, face-detect/tonemap modes, API 36+ AE priority / color-correction
+  modes) are read and logged at debug level per camera.
+- **Logcat JSON**: the finished profile is serialized pretty-printed and logged under
+  tag `OmniCamProfiler`, chunked at line boundaries (≤3500 chars) so logcat never
+  truncates it.
+- **UI**: the skeleton screen gains a "Camera audit" card — tier badge
+  (e.g. "Tier 2 · Mid-Range") and, per camera: facing/label, hardware level, 35 mm-eq
+  focal length, RAW format, manual sensor, Ultra HDR, OIS / HW Low-Light Boost,
+  max JPEG size, extensions. Profiling runs through `SkeletonViewModel` on the IO
+  dispatcher; failures show an honest error line instead of crashing. The audit does
+  **not** need the CAMERA permission (enumeration is permission-free), so it runs on
+  first launch either way.
+- **Tests** (36 new in `:device-profiler`, +2 in `:ui`): `DeviceProfileSerializationTest` (round-trip, schema v1 field /
+  enum names in JSON, invalid-tier rejection), `ProfileMathTest` (focal conversion,
+  labels, RAW precedence, sizes, FPS, stall, chunking), `DeviceTierCalculatorTest`
+  (Tier 0–3 rules incl. storage-cap behavior), updated `SkeletonViewModelTest`
+  (profile success/failure states).
+- `:camera-core` gained profiler↔domain facing mappers; `:device-profiler` now depends
+  on CameraX core/lifecycle/extensions artifacts (Apache-2.0) for the Extensions probe.
+
+### Deviations / notes (each verified, none architectural)
+
+- **Three design-listed constants were not found** in current AOSP
+  `CameraMetadata`/`CameraCharacteristics` (checked Dec 2026): `INFO_DEVICE_TYPE`,
+  `DYNAMIC_RANGE_PROFILE_HLG10`, and `CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_OPTIMIZED`.
+  Rather than risk a compile break I can't test here, those are not referenced:
+  `supportsTenBitHlg` derives from the verified `DYNAMIC_RANGE_TEN_BIT` capability,
+  `supportsPreviewStab` from `CONTROL_VIDEO_STABILIZATION_MODE_ON`, and the device-type
+  key is omitted from the debug trail. The CameraX 1.7 ExtensionsManager API
+  (`getInstance` suspend + `isExtensionAvailable(CameraSelector, mode)` +
+  `ExtensionMode.*`) was verified against the official API reference.
+- Benchmark fields are the schema defaults in M2 (`storageWriteMBps = 0.0` = "not
+  measured yet"); M3 fills them and finalizes the tier. `appliedQuirks` stays empty
+  until the M4 quirks DB.
+
+### Try it on your phone / in Android Studio
+
+1. Sync in Android Studio (it will download the serialization plugin + CameraX
+   artifacts), select variant **`fossDebug`**, run on a real phone.
+2. The skeleton screen should show the **Camera audit** card with your phone's real
+   cameras, tier and capabilities (this works even before granting the CAMERA
+   permission; deny it and relaunch to confirm nothing crashes).
+3. M2 verification — stream the profile JSON:
+   `adb logcat -s OmniCamProfiler` then relaunch the app; expect a
+   `===== DeviceProfile JSON … =====` header, `[1/N] {` … chunks, and
+   `===== End DeviceProfile JSON =====`.
+4. Rotate the phone (audit state survives), and run the JVM tests:
+   `./gradlew testFossDebugUnitTest` (profiler tests also run via
+   `:device-profiler:testDebugUnitTest`).
+
+### Known limits of M2
+
+- No storage benchmark or disk cache yet (M3): every launch re-audits live and
+  `storageWriteMBps` reads `0.0`; the tier therefore ignores the storage term.
+- `maxVideoResolution` is the largest advertised YUV size (a proxy ceiling), and
+  `maxJpegResolution` the largest HAL JPEG size — neither is clamped to the
+  settings-engine matrix until M4.
+- Lens labels and 35 mm equivalents are computed from HAL-reported focal lengths and
+  sensor physical size; OEMs that report unusual values may land a lens in a
+  neighbouring label bucket (documented heuristics in `ProfileMath`).
+- Still no compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification; if it reports an unresolved
+  Camera2/CameraX symbol, paste the error back and I'll adjust.
+
 ### Next
 
-M2 — Hardware Profiler Foundation (CameraX + Camera2 interop enumeration, cached
-`DeviceProfile`).
+M3 — Storage Benchmark & JSON Cache (32 MiB `FileChannel` write probe + atomic JSON
+cache + fingerprint invalidation).

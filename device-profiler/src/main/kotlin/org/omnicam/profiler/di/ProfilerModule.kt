@@ -16,4 +16,10 @@ abstract class ProfilerModule {
     abstract fun bindDeviceEnvironmentProvider(
         impl: AndroidDeviceEnvironmentProvider,
     ): DeviceEnvironmentProvider
+
+    @Binds
+    @Singleton
+    abstract fun bindDeviceCapabilityProfiler(
+        impl: AndroidDeviceCapabilityProfiler,
+    ): DeviceCapabilityProfiler
 }

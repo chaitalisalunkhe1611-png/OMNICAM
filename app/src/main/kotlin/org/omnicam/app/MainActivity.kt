@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
                 ) == PackageManager.PERMISSION_GRANTED
                 skeletonViewModel.setCameraPermissionGranted(granted)
                 skeletonViewModel.loadEnvironment()
+                skeletonViewModel.loadDeviceProfile()
             }
 
             OmniCamTheme {
