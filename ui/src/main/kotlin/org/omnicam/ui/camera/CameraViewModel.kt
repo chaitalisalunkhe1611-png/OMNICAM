@@ -15,8 +15,19 @@ import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
 import org.omnicam.camera.CaptureFlashMode
+import org.omnicam.camera.VendorExtension
+import org.omnicam.camera.toCameraLensFacing
 import org.omnicam.profiler.DeviceProfilerRepository
+import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceProfile
+import org.omnicam.settings.SettingsEngine
+import org.omnicam.settings.model.CaptureMode
+import org.omnicam.settings.model.CapturePlan
+import org.omnicam.settings.model.ExtensionMode
+import org.omnicam.settings.model.MemoryState
+import org.omnicam.settings.model.OutputFormat
+import org.omnicam.settings.model.SceneContext
+import org.omnicam.settings.model.ThermalState
 import org.omnicam.storage.InsufficientStorageException
 import org.omnicam.storage.JpegToSave
 import org.omnicam.storage.MediaStoreWriter
@@ -24,7 +35,7 @@ import org.omnicam.storage.SavedPhoto
 import org.omnicam.storage.StorageWriteException
 import javax.inject.Inject
 
-/** UI state for the auto-photo screen (M6 capture + M7 lens/flash). */
+/** UI state for the auto-photo screen (M6 capture + M7 lens/flash + M8 plan). */
 data class CameraUiState(
     val facing: CameraLensFacing = CameraLensFacing.BACK,
     val isBinding: Boolean = false,
@@ -34,20 +45,83 @@ data class CameraUiState(
     val lastSavedPhoto: SavedPhoto? = null,
     /** Transient capture/save failure shown until dismissed. */
     val errorMessage: String? = null,
+    /** Transient success notice (e.g. burst completion), mutually exclusive-ish with errors. */
+    val noticeMessage: String? = null,
+    /** Live capture progress ("Capturing 3/8") while a burst runs. */
+    val burstStatus: String? = null,
     /** Verified lens pills for the current facing (empty until profiled). */
     val lensOptions: List<CameraLensOption> = emptyList(),
     /** Currently selected lens pill, or null while unknown. */
     val activeLens: CameraLensOption? = null,
     /** How [activeLens] was reached (exact ID vs zoom emulation). */
     val lensBackend: LensBackend = LensBackend.ZOOM_FALLBACK,
+    /** Latest settings-engine plan for the active camera (drives the status pill). */
+    val activePlan: CapturePlan? = null,
+    /** Manual extension override (M8 device-test groundwork); null = engine AUTO. */
+    val extensionOverride: ExtensionMode? = null,
 )
+
+/** Maps the settings-engine extension decision onto the camera-core domain enum. */
+internal fun ExtensionMode.toVendorExtension(): VendorExtension = when (this) {
+    ExtensionMode.NONE -> VendorExtension.NONE
+    ExtensionMode.NIGHT -> VendorExtension.NIGHT
+    ExtensionMode.HDR -> VendorExtension.HDR
+    ExtensionMode.BOKEH -> VendorExtension.BOKEH
+}
+
+/**
+ * Center status-pill text (DESIGN.md section 6): engine/override mode plus
+ * output format, e.g. `"AUTO • JPEG"`, `"NIGHT • JPEG"`, `"AUTO • ULTRA HDR"`.
+ * With an override active, the actually-bound extension ([actualExtension])
+ * is shown so unavailable extensions read back as AUTO.
+ */
+internal fun planStatusText(
+    plan: CapturePlan?,
+    override: ExtensionMode?,
+    actualExtension: VendorExtension,
+): String {
+    val modeLabel = if (override != null) {
+        when (actualExtension) {
+            VendorExtension.NIGHT -> "NIGHT"
+            VendorExtension.HDR -> "HDR"
+            VendorExtension.BOKEH -> "BOKEH"
+            VendorExtension.NONE -> "AUTO"
+        }
+    } else {
+        when (plan?.extensionMode) {
+            ExtensionMode.NIGHT -> "NIGHT"
+            ExtensionMode.HDR -> "HDR"
+            ExtensionMode.BOKEH -> "BOKEH"
+            else -> "AUTO"
+        }
+    }
+    val outputLabel = when (plan?.outputFormat) {
+        OutputFormat.JPEG_ULTRA_HDR -> "ULTRA HDR"
+        OutputFormat.RAW_PLUS_JPEG -> "RAW+JPEG"
+        else -> "JPEG"
+    }
+    return "$modeLabel • $outputLabel"
+}
+
+/**
+ * Neutral daylight scene used until real scene inputs exist (lux sensor /
+ * ML scene tags are later milestones). Deliberately conservative: the
+ * engine stays in plain AUTO/JPEG (+ Ultra HDR where the tier qualifies)
+ * and never fabricates night/burst conditions. The manual extension
+ * override exists so OEM extension sessions remain device-testable.
+ */
+private val NEUTRAL_SCENE = SceneContext(lux = NEUTRAL_LUX)
+
+private const val NEUTRAL_LUX = 300f
 
 /**
  * Drives the auto-photo screen: binds the [CameraController] to the screen's
  * lifecycle owner, switches physical lenses from the device profile
- * (falling back to digital zoom when a lens ID cannot be bound), cycles the
- * flash mode, adjusts exposure compensation, and runs the
- * capture → MediaStore-save pipeline on shutter presses.
+ * (falling back to digital zoom when a lens ID cannot be bound), computes a
+ * settings-engine [CapturePlan] per camera and applies its extension /
+ * Ultra HDR decisions at bind time, cycles flash, adjusts exposure
+ * compensation, and runs capture → save (honoring plan burst counts) on
+ * shutter presses.
  */
 @HiltViewModel
 class CameraViewModel @Inject constructor(
@@ -71,6 +145,9 @@ class CameraViewModel @Inject constructor(
     val exposureRange: StateFlow<IntRange> = cameraController.exposureRange
     val exposureStep: StateFlow<Float> = cameraController.exposureStep
 
+    /** Extension actually engaged by the bound session (status-pill truth). */
+    val activeExtension: StateFlow<VendorExtension> = cameraController.activeExtension
+
     private var latestProfile: DeviceProfile? = null
 
     init {
@@ -79,11 +156,13 @@ class CameraViewModel @Inject constructor(
                 latestProfile = profile
                 _uiState.update { state ->
                     val options = lensOptionsFor(profile, state.facing)
+                    val activeLens = state.activeLens?.takeIf { active ->
+                        options.any { it.cameraId == active.cameraId }
+                    } ?: options.mainOrFirst()
                     state.copy(
                         lensOptions = options,
-                        activeLens = state.activeLens?.takeIf { active ->
-                            options.any { it.cameraId == active.cameraId }
-                        } ?: options.mainOrFirst(),
+                        activeLens = activeLens,
+                        activePlan = computePlanForActive(profile, activeLens, state.facing),
                     )
                 }
             }
@@ -92,20 +171,29 @@ class CameraViewModel @Inject constructor(
 
     /**
      * Binds (or rebinds) the camera for the current facing via the default
-     * CameraX selector. Safe to call on every screen entry; duplicate
-     * in-flight binds are ignored.
+     * CameraX selector, applying the current plan's extension/Ultra HDR
+     * decisions. Safe to call on every screen entry; duplicate in-flight
+     * binds are ignored.
      */
     fun bindCamera(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
         if (_uiState.value.isBinding) return
         val facing = _uiState.value.facing
+        val plan = computeActivePlan()
         _uiState.update { it.copy(isBinding = true, bindError = null) }
         viewModelScope.launch {
             try {
-                cameraController.bind(lifecycleOwner, facing, targetRotation)
+                cameraController.bind(
+                    lifecycleOwner = lifecycleOwner,
+                    facing = facing,
+                    targetRotation = targetRotation,
+                    extension = effectiveExtension(plan),
+                    ultraHdr = effectiveUltraHdr(plan),
+                )
                 _uiState.update { state ->
                     state.copy(
                         isBinding = false,
                         bindError = null,
+                        activePlan = plan,
                         activeLens = state.lensOptions.mainOrFirst(),
                         lensBackend = LensBackend.ZOOM_FALLBACK,
                     )
@@ -133,6 +221,20 @@ class CameraViewModel @Inject constructor(
         val state = _uiState.value
         if (state.isBinding) return
         if (state.activeLens?.cameraId == option.cameraId) return
+        bindLensInternal(option, lifecycleOwner, targetRotation)
+    }
+
+    /** Binds [option] (exact ID first, zoom fallback) with its computed plan. */
+    private fun bindLensInternal(
+        option: CameraLensOption,
+        lifecycleOwner: LifecycleOwner,
+        targetRotation: Int,
+    ) {
+        if (_uiState.value.isBinding) return
+        val plan = latestProfile?.let { profile ->
+            profile.cameras.firstOrNull { it.id == option.cameraId }
+                ?.let { camera -> computePlan(profile, camera) }
+        }
         _uiState.update { it.copy(isBinding = true, bindError = null, errorMessage = null) }
         viewModelScope.launch {
             try {
@@ -141,12 +243,20 @@ class CameraViewModel @Inject constructor(
                     cameraId = option.cameraId,
                     facing = option.facing,
                     targetRotation = targetRotation,
+                    extension = effectiveExtension(plan),
+                    ultraHdr = effectiveUltraHdr(plan),
                 )
                 val backend = if (boundById) {
                     cameraController.setZoomRatio(1.0f)
                     LensBackend.PHYSICAL
                 } else {
-                    cameraController.bind(lifecycleOwner, option.facing, targetRotation)
+                    cameraController.bind(
+                        lifecycleOwner = lifecycleOwner,
+                        facing = option.facing,
+                        targetRotation = targetRotation,
+                        extension = effectiveExtension(plan),
+                        ultraHdr = effectiveUltraHdr(plan),
+                    )
                     cameraController.setZoomRatio(option.zoomRatio)
                     LensBackend.ZOOM_FALLBACK
                 }
@@ -157,6 +267,7 @@ class CameraViewModel @Inject constructor(
                         facing = option.facing,
                         activeLens = option,
                         lensBackend = backend,
+                        activePlan = plan,
                     )
                 }
             } catch (e: CancellationException) {
@@ -169,6 +280,28 @@ class CameraViewModel @Inject constructor(
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * Cycles the manual extension override AUTO → NIGHT → HDR → BOKEH → AUTO
+     * (M8 groundwork so extension sessions are device-testable before real
+     * scene inputs exist) and rebinds the active lens with the new decision.
+     */
+    fun cycleExtensionOverride(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
+        val next = when (_uiState.value.extensionOverride) {
+            null -> ExtensionMode.NIGHT
+            ExtensionMode.NIGHT -> ExtensionMode.HDR
+            ExtensionMode.HDR -> ExtensionMode.BOKEH
+            ExtensionMode.BOKEH -> null
+            ExtensionMode.NONE -> ExtensionMode.NIGHT
+        }
+        _uiState.update { it.copy(extensionOverride = next) }
+        val activeLens = _uiState.value.activeLens
+        if (activeLens != null) {
+            bindLensInternal(activeLens, lifecycleOwner, targetRotation)
+        } else {
+            bindCamera(lifecycleOwner, targetRotation)
         }
     }
 
@@ -185,7 +318,7 @@ class CameraViewModel @Inject constructor(
         }
         val defaultOption = options.mainOrFirst()
         if (defaultOption != null) {
-            selectLens(defaultOption, lifecycleOwner, targetRotation)
+            bindLensInternal(defaultOption, lifecycleOwner, targetRotation)
         } else {
             bindCamera(lifecycleOwner, targetRotation)
         }
@@ -222,26 +355,53 @@ class CameraViewModel @Inject constructor(
     }
 
     /**
-     * Shutter press: captures JPEG bytes in memory, then persists them via
-     * [MediaStoreWriter]. Extra presses while a capture is in flight are
-     * ignored.
+     * Shutter press: computes a fresh plan for the active camera, captures
+     * `plan.burstFrameCount` JPEGs (1 in MVP — the Vulkan burst gate stays
+     * inert until the v2 profiler), and persists each via [MediaStoreWriter]
+     * (Ultra HDR bytes verbatim when the plan selects JPEG_R). Extra presses
+     * while a capture is in flight are ignored.
      */
     fun takePhoto() {
         if (_uiState.value.isCapturing) return
-        _uiState.update { it.copy(isCapturing = true, errorMessage = null) }
+        val plan = computeActivePlan() ?: _uiState.value.activePlan
+        val frameCount = (plan?.burstFrameCount ?: 1).coerceAtLeast(1)
+        val ultraHdr = effectiveUltraHdr(plan)
+        _uiState.update {
+            it.copy(
+                isCapturing = true,
+                errorMessage = null,
+                noticeMessage = null,
+                burstStatus = null,
+                activePlan = plan,
+            )
+        }
         viewModelScope.launch {
+            var lastSaved: SavedPhoto? = null
             try {
                 val isFront = _uiState.value.facing == CameraLensFacing.FRONT
-                val bytes = cameraController.captureJpegBytes()
-                val saved = mediaStoreWriter.saveJpeg(
-                    JpegToSave(
-                        bytes = bytes,
-                        capturedAtEpochMs = System.currentTimeMillis(),
-                        isFrontCamera = isFront,
-                    ),
-                )
+                for (frame in 1..frameCount) {
+                    if (frameCount > 1) {
+                        _uiState.update { it.copy(burstStatus = "Capturing $frame/$frameCount") }
+                    }
+                    val bytes = cameraController.captureJpegBytes()
+                    lastSaved = mediaStoreWriter.saveJpeg(
+                        JpegToSave(
+                            bytes = bytes,
+                            capturedAtEpochMs = System.currentTimeMillis(),
+                            isFrontCamera = isFront,
+                            isUltraHdr = ultraHdr,
+                            burstIndex = if (frameCount > 1) frame else null,
+                        ),
+                    )
+                }
                 _uiState.update {
-                    it.copy(isCapturing = false, lastSavedPhoto = saved, errorMessage = null)
+                    it.copy(
+                        isCapturing = false,
+                        burstStatus = null,
+                        lastSavedPhoto = lastSaved,
+                        noticeMessage = if (frameCount > 1) "Saved $frameCount photos" else null,
+                        errorMessage = null,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -249,27 +409,44 @@ class CameraViewModel @Inject constructor(
                 _uiState.update {
                     it.copy(
                         isCapturing = false,
+                        burstStatus = null,
+                        lastSavedPhoto = lastSaved,
                         errorMessage = e.message ?: "Not enough free space to save the photo.",
                     )
                 }
             } catch (e: StorageWriteException) {
                 _uiState.update {
-                    it.copy(isCapturing = false, errorMessage = "Could not save the photo to the gallery.")
+                    it.copy(
+                        isCapturing = false,
+                        burstStatus = null,
+                        lastSavedPhoto = lastSaved,
+                        errorMessage = "Could not save the photo to the gallery.",
+                    )
                 }
             } catch (e: CameraCaptureException) {
                 _uiState.update {
-                    it.copy(isCapturing = false, errorMessage = "Capture failed. Try again.")
+                    it.copy(
+                        isCapturing = false,
+                        burstStatus = null,
+                        lastSavedPhoto = lastSaved,
+                        errorMessage = "Capture failed. Try again.",
+                    )
                 }
             } catch (t: Throwable) {
                 _uiState.update {
-                    it.copy(isCapturing = false, errorMessage = "Unexpected camera error. See logcat (OmniCamCamera).")
+                    it.copy(
+                        isCapturing = false,
+                        burstStatus = null,
+                        lastSavedPhoto = lastSaved,
+                        errorMessage = "Unexpected camera error. See logcat (OmniCamCamera).",
+                    )
                 }
             }
         }
     }
 
     fun clearError() {
-        _uiState.update { it.copy(errorMessage = null) }
+        _uiState.update { it.copy(errorMessage = null, noticeMessage = null) }
     }
 
     /** Releases the camera (screen disposed or ViewModel cleared). */
@@ -281,4 +458,54 @@ class CameraViewModel @Inject constructor(
         cameraController.release()
         super.onCleared()
     }
+
+    // ---- plan plumbing ----
+
+    private fun computePlan(profile: DeviceProfile, camera: CameraSensorProfile): CapturePlan =
+        SettingsEngine.computeCapturePlan(
+            profile = profile,
+            camera = camera,
+            scene = NEUTRAL_SCENE,
+            thermal = ThermalState(),
+            memory = MemoryState(),
+            mode = CaptureMode.AUTO_PHOTO,
+        )
+
+    /** Plan for the currently active camera (by lens ID, then facing). */
+    private fun computeActivePlan(): CapturePlan? {
+        val profile = latestProfile ?: return null
+        val camera = activeCameraProfile() ?: return null
+        return computePlan(profile, camera)
+    }
+
+    private fun computePlanForActive(
+        profile: DeviceProfile?,
+        activeLens: CameraLensOption?,
+        facing: CameraLensFacing,
+    ): CapturePlan? {
+        if (profile == null) return null
+        val camera = profile.cameras.firstOrNull { it.id == activeLens?.cameraId }
+            ?: profile.cameras.firstOrNull { it.facing.toCameraLensFacing() == facing }
+            ?: return null
+        return computePlan(profile, camera)
+    }
+
+    private fun activeCameraProfile(): CameraSensorProfile? {
+        val profile = latestProfile ?: return null
+        val state = _uiState.value
+        return profile.cameras.firstOrNull { it.id == state.activeLens?.cameraId }
+            ?: profile.cameras.firstOrNull { it.facing.toCameraLensFacing() == state.facing }
+            ?: profile.cameras.firstOrNull {
+                it.facing.toCameraLensFacing() == CameraLensFacing.BACK
+            }
+            ?: profile.cameras.firstOrNull()
+    }
+
+    /** Extension to bind: manual override wins over the engine decision. */
+    private fun effectiveExtension(plan: CapturePlan?): VendorExtension =
+        (_uiState.value.extensionOverride ?: plan?.extensionMode ?: ExtensionMode.NONE)
+            .toVendorExtension()
+
+    private fun effectiveUltraHdr(plan: CapturePlan?): Boolean =
+        plan?.outputFormat == OutputFormat.JPEG_ULTRA_HDR
 }

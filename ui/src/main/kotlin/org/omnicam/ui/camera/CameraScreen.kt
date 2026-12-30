@@ -79,6 +79,7 @@ fun CameraScreen(
     val exposureIndex by viewModel.exposureIndex.collectAsStateWithLifecycle()
     val exposureRange by viewModel.exposureRange.collectAsStateWithLifecycle()
     val exposureStep by viewModel.exposureStep.collectAsStateWithLifecycle()
+    val activeExtension by viewModel.activeExtension.collectAsStateWithLifecycle()
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
@@ -213,10 +214,20 @@ fun CameraScreen(
             } else {
                 Box(modifier = Modifier.size(48.dp))
             }
+            val pillText = if (uiState.activePlan != null || uiState.extensionOverride != null) {
+                planStatusText(uiState.activePlan, uiState.extensionOverride, activeExtension)
+            } else {
+                null
+            }
             Text(
-                text = readoutText(zoomRatio, uiState),
+                text = readoutText(zoomRatio, uiState, pillText),
                 color = Color.White,
                 style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50.dp))
+                    .background(Color.White.copy(alpha = 0.25f))
+                    .clickable { viewModel.cycleExtensionOverride(lifecycleOwner, currentRotation()) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
             )
             IconButton(onClick = onBack) {
                 Icon(
@@ -237,6 +248,8 @@ fun CameraScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val statusText = uiState.errorMessage
+                ?: uiState.burstStatus
+                ?: uiState.noticeMessage
                 ?: uiState.lastSavedPhoto?.let { saved ->
                     "Saved to gallery · ${saved.widthPx}×${saved.heightPx}"
                 }
@@ -363,11 +376,14 @@ fun CameraScreen(
     }
 }
 
-private fun readoutText(zoomRatio: Float, uiState: CameraUiState): String {
-    val parts = mutableListOf(
-        String.format(Locale.US, "%.1f", zoomRatio) + "x",
-        uiState.facing.name,
-    )
+private fun readoutText(
+    zoomRatio: Float,
+    uiState: CameraUiState,
+    statusText: String?,
+): String {
+    // §6 center pill shows the plan status when known; facing otherwise.
+    val parts = mutableListOf(if (statusText != null) statusText else uiState.facing.name)
+    parts += String.format(Locale.US, "%.1f", zoomRatio) + "x"
     uiState.activeLens?.let { lens ->
         parts += if (lens.focalLength35mmEq >= 10.0) {
             "${lens.focalLength35mmEq.roundToInt()}mm"

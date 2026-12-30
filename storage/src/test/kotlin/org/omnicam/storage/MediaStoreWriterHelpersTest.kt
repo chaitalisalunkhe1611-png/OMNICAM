@@ -3,6 +3,7 @@ package org.omnicam.storage
 import androidx.exifinterface.media.ExifInterface
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class MediaStoreWriterHelpersTest {
@@ -28,6 +29,14 @@ class MediaStoreWriterHelpersTest {
         val name = displayNameFor(1_700_000_000_000L)
         assertTrue(name.startsWith("omnicam_IMG_"))
         assertTrue(name.endsWith(".jpg"))
+    }
+
+    @Test
+    fun displayNameFor_burstIndex_appendsBurstSuffix() {
+        assertTrue(displayNameFor(1_700_000_000_000L, burstIndex = 3).contains("_burst03.jpg"))
+        assertTrue(displayNameFor(1_700_000_000_000L, burstIndex = 12).contains("_burst12.jpg"))
+        assertTrue(displayNameFor(1_700_000_000_000L, burstIndex = null).endsWith(".jpg"))
+        assertFalse(displayNameFor(1_700_000_000_000L).contains("burst"))
     }
 
     @Test

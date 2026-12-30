@@ -521,8 +521,82 @@ per the milestone table.
 - No compile check possible in this sandbox (no JDK/Android SDK) — first
   Android Studio sync is the real build verification.
 
+## M8 — CameraX Extensions & Ultra HDR ✅
+
+Settings-engine `CapturePlan` now drives real captures: OEM extension
+sessions (`NIGHT`/`HDR`/`BOKEH`) bind at session level, Ultra HDR `JPEG_R`
+output engages on supported cameras, and the §6 center status pill shows
+the live plan. Milestone acceptance: *"Night Extension captures cleanly;
+ImageAnalysis auto-suspends while active"* — there is no `ImageAnalysis`
+bound yet (ML arrives later), so suspension is vacuous for now; the
+extension session itself is the deliverable.
+
+### What was built
+
+- **`:camera-core`**: `VendorExtension` domain enum; `bind`/`bindToCameraId`
+  take `extension` + `ultraHdr`. When an extension is requested, the
+  controller awaits the process-wide `ExtensionsManager` (Kotlin suspend
+  `getInstance`, cached), checks `isExtensionAvailable(selector, mode)`,
+  and binds `ExtensionSessionConfig(mode, manager, preview, imageCapture)`
+  via the SessionConfig overload — any failure logs and falls back to a
+  plain bind. `activeExtension` flow reports what actually engaged.
+  Ultra HDR: `ImageCapture` is rebuilt per bind with
+  `OUTPUT_FORMAT_JPEG_ULTRA_HDR` when
+  `ImageCaptureCapabilities.supportedOutputFormats` contains it (plain
+  selector query; extension+UltraHDR combos work on modern flagships).
+- **`:ui` `CameraViewModel`**: computes a fresh `CapturePlan` (neutral
+  daylight `SceneContext`, zero thermal/memory pressure — real inputs are
+  later milestones) for the active camera at bind/select/flip/shutter;
+  plan decides extension session + Ultra HDR at bind time; shutter
+  re-computes and honors `burstFrameCount` (always 1 in MVP — the Vulkan
+  gate `benchmarks.useVulkanCompute` stays false until the v2 profiler).
+  **Manual extension override** (tap the center status pill:
+  AUTO → NIGHT → HDR → BOKEH → AUTO) rebinds the active lens — deliberate
+  M8 groundwork so extension sessions are device-testable before lux/ML
+  scene inputs exist; the pill shows the *actually bound* extension.
+- **`:ui` `CameraScreen`**: center pill now reads e.g. `AUTO • ULTRA HDR`
+  (mode • output format) with zoom/focal after it; burst progress and
+  "Saved N photos" notices in the status line.
+- **`:storage`**: `JpegToSave.isUltraHdr` writes bytes **verbatim**
+  (EXIF rewrite skipped — it can drop the JPEG_R gainmap; HAL EXIF is
+  already present), `burstIndex` adds `_burstNN` filename suffixes.
+- **Tests**: +6 `CameraViewModelTest` (Pixel Ultra HDR plan at bind,
+  LEGACY plain JPEG, override cycle rebinds with each forced extension,
+  Ultra HDR byte flag to writer, burst loop saves all 8 frames under a
+  synthetic Vulkan-gated profile, `planStatusText` formats) +1 storage
+  filename test. Suites: `:ui` 46, `:device-profiler` 78,
+  `:settings-engine` 32, `:storage` 8.
+
+### Verify on device (Android Studio)
+
+1. Sync + build `fossDebug`, real phone with OEM extensions (Pixel/Samsung).
+2. Open Camera: center pill shows the plan (`AUTO • ULTRA HDR` on
+   Tier ≥2 + supported, else `AUTO • JPEG`).
+3. Tap the pill to force **NIGHT** → pill reads `NIGHT • …`, preview
+   session switches to the Night extension; shutter captures cleanly
+   (longer exposure in the dark is expected). If the pill falls back to
+   `AUTO`, the extension isn't advertised for that lens (check logcat
+   `OmniCamCamera` + Diagnostics).
+4. Ultra HDR: on a supported phone the saved photo shows HDR rendering in
+   a gainmap-capable viewer (Google Photos/Chrome); `logcat` shows
+   `ultraHdr=true` at bind.
+5. `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M8
+
+- Scene inputs are neutral placeholders (lux/backlit/faces unwired):
+  engine-driven NIGHT/HDR/BOKEH never trigger on their own yet — only the
+  manual override engages extensions. Lux sensor + ML arrive later.
+- `RAW_PLUS_JPEG` plans (PRO mode) not captured yet (M10); burst loop is
+  inert while `useVulkanCompute=false` (always 1 frame in MVP).
+- Ultra HDR capability is queried with the plain selector, not the
+  extension session config — fine on current flagships, revisit if a
+  device reports mismatches.
+- No compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification.
+
 ### Next
 
-M8 — Settings-engine-driven capture: `CapturePlan` wiring (extensions
-AUTO/NIGHT/HDR where advertised, Ultra HDR JPEG_R output settings, burst
-groundwork) decided per shot from profile + scene context.
+M9 — Video recording & Feature Groups: CameraX `Recorder` (H.264/HEVC
+10-bit where advertised), 1080p/4K per the M4 video plan, preview
+stabilization + HLG10 via `FeatureGroup`s, gallery save via `:storage`.

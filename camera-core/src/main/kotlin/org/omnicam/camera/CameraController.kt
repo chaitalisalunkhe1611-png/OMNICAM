@@ -15,6 +15,9 @@ import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.TorchState
 import androidx.camera.core.ZoomState
+import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionSessionConfig
+import androidx.camera.extensions.ExtensionsManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
@@ -42,11 +45,20 @@ enum class CaptureFlashMode {
     ON,
 }
 
+/** OEM vendor extension to engage for the bound session (M8). */
+enum class VendorExtension {
+    NONE,
+    NIGHT,
+    HDR,
+    BOKEH,
+}
+
 /**
  * Owns the CameraX preview + still-capture pipeline for the auto-photo
  * screen: lifecycle binding (by facing or by exact camera ID for physical
- * lens switching), the [SurfaceRequest] stream the Compose viewfinder
- * renders, tap-to-focus metering, pinch zoom, flash cycling, exposure
+ * lens switching), optional OEM extension sessions and Ultra HDR output
+ * (M8), the [SurfaceRequest] stream the Compose viewfinder renders,
+ * tap-to-focus metering, pinch zoom, flash cycling, exposure
  * compensation, torch state, and in-memory JPEG capture (bytes are handed
  * to `:storage` for the MediaStore write).
  */
@@ -69,6 +81,9 @@ interface CameraController {
     /** Lens facing of the currently bound camera, or null while unbound. */
     val activeFacing: StateFlow<CameraLensFacing?>
 
+    /** Extension actually engaged by the last bind (NONE for plain sessions). */
+    val activeExtension: StateFlow<VendorExtension>
+
     /** Current still-capture flash mode. */
     val flashMode: StateFlow<CaptureFlashMode>
 
@@ -88,12 +103,20 @@ interface CameraController {
     val torchEnabled: StateFlow<Boolean>
 
     /**
-     * Binds Preview + ImageCapture for [facing] to [lifecycleOwner].
-     * Re-binding unbinds the previous camera first. Must be called from the
-     * main thread (enforced internally).
+     * Binds Preview + ImageCapture for [facing] to [lifecycleOwner],
+     * optionally inside an OEM [extension] session and/or with Ultra HDR
+     * output (both degrade gracefully when unsupported). Re-binding unbinds
+     * the previous camera first. Must be called from the main thread
+     * (enforced internally).
      * @throws IllegalStateException when no camera matches [facing]
      */
-    suspend fun bind(lifecycleOwner: LifecycleOwner, facing: CameraLensFacing, targetRotation: Int)
+    suspend fun bind(
+        lifecycleOwner: LifecycleOwner,
+        facing: CameraLensFacing,
+        targetRotation: Int,
+        extension: VendorExtension = VendorExtension.NONE,
+        ultraHdr: Boolean = false,
+    )
 
     /**
      * Binds the exact camera [cameraId] (physical lens switching, M7).
@@ -106,6 +129,8 @@ interface CameraController {
         cameraId: String,
         facing: CameraLensFacing,
         targetRotation: Int,
+        extension: VendorExtension = VendorExtension.NONE,
+        ultraHdr: Boolean = false,
     ): Boolean
 
     /** Updates the target rotation (a `Surface.ROTATION_*` constant) of both use cases. */
@@ -132,7 +157,8 @@ interface CameraController {
 
     /**
      * Captures one JPEG into memory and returns its bytes (already upright;
-     * CameraX applies rotation to the encoded stream).
+     * CameraX applies rotation to the encoded stream). With Ultra HDR
+     * output the bytes carry the JPEG_R gainmap.
      * @throws CameraCaptureException when the capture fails
      */
     suspend fun captureJpegBytes(): ByteArray
@@ -164,6 +190,9 @@ class AndroidCameraController @Inject constructor(
     private val _activeFacing = MutableStateFlow<CameraLensFacing?>(null)
     override val activeFacing: StateFlow<CameraLensFacing?> = _activeFacing.asStateFlow()
 
+    private val _activeExtension = MutableStateFlow(VendorExtension.NONE)
+    override val activeExtension: StateFlow<VendorExtension> = _activeExtension.asStateFlow()
+
     private val _flashMode = MutableStateFlow(CaptureFlashMode.AUTO)
     override val flashMode: StateFlow<CaptureFlashMode> = _flashMode.asStateFlow()
 
@@ -187,13 +216,12 @@ class AndroidCameraController @Inject constructor(
         setSurfaceProvider { request -> _surfaceRequests.value = request }
     }
 
-    private val imageCapture: ImageCapture = ImageCapture.Builder()
-        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-        .setFlashMode(ImageCapture.FLASH_MODE_AUTO)
-        .build()
+    /** Rebuilt on every bind (output format / flash mode are build-time). */
+    private var imageCapture: ImageCapture = buildImageCapture(ImageCapture.OUTPUT_FORMAT_JPEG)
 
     private var boundCamera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    private var extensionsManager: ExtensionsManager? = null
 
     private val zoomObserver = Observer<ZoomState> { state ->
         if (state != null) {
@@ -221,6 +249,8 @@ class AndroidCameraController @Inject constructor(
         lifecycleOwner: LifecycleOwner,
         facing: CameraLensFacing,
         targetRotation: Int,
+        extension: VendorExtension,
+        ultraHdr: Boolean,
     ) {
         withContext(Dispatchers.Main) {
             val provider = awaitCameraProvider()
@@ -234,7 +264,12 @@ class AndroidCameraController @Inject constructor(
             if (!available) {
                 throw IllegalStateException("No camera available for facing $facing")
             }
-            bindLocked(provider, lifecycleOwner, selector, facing, targetRotation)
+            val manager = if (extension != VendorExtension.NONE) {
+                awaitExtensionsManager(provider)
+            } else {
+                null
+            }
+            bindLocked(provider, lifecycleOwner, selector, facing, targetRotation, extension, ultraHdr, manager)
         }
     }
 
@@ -243,6 +278,8 @@ class AndroidCameraController @Inject constructor(
         cameraId: String,
         facing: CameraLensFacing,
         targetRotation: Int,
+        extension: VendorExtension,
+        ultraHdr: Boolean,
     ): Boolean = withContext(Dispatchers.Main) {
         val provider = awaitCameraProvider()
         cameraProvider = provider
@@ -254,11 +291,16 @@ class AndroidCameraController @Inject constructor(
             val selector = CameraSelector.Builder()
                 .addCameraFilter { infos -> infos.filter { it.cameraId == cameraId } }
                 .build()
-            runCatching { bindLocked(provider, lifecycleOwner, selector, facing, targetRotation) }
-                .onFailure {
-                    Log.w(TAG, "Binding camera id $cameraId failed; caller falls back.", it)
-                }
-                .isSuccess
+            val manager = if (extension != VendorExtension.NONE) {
+                awaitExtensionsManager(provider)
+            } else {
+                null
+            }
+            runCatching {
+                bindLocked(provider, lifecycleOwner, selector, facing, targetRotation, extension, ultraHdr, manager)
+            }.onFailure {
+                Log.w(TAG, "Binding camera id $cameraId failed; caller falls back.", it)
+            }.isSuccess
         }
     }
 
@@ -269,20 +311,96 @@ class AndroidCameraController @Inject constructor(
         selector: CameraSelector,
         facing: CameraLensFacing,
         targetRotation: Int,
+        extension: VendorExtension,
+        ultraHdr: Boolean,
+        extensionsManager: ExtensionsManager?,
     ) {
         stopObservingControls()
         provider.unbindAll()
+
+        val useUltraHdr = ultraHdr && isUltraHdrSupported(provider, selector)
+        if (ultraHdr && !useUltraHdr) {
+            Log.d(TAG, "Ultra HDR requested but not supported for selector; plain JPEG.")
+        }
+        imageCapture = buildImageCapture(
+            if (useUltraHdr) ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR
+            else ImageCapture.OUTPUT_FORMAT_JPEG,
+        )
         preview.targetRotation = targetRotation
         imageCapture.targetRotation = targetRotation
-        val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+
+        var boundExtension = VendorExtension.NONE
+        val extensionCamera = if (extension != VendorExtension.NONE && extensionsManager != null) {
+            val modeConstant = extensionConstant(extension)
+            val available = runCatching {
+                extensionsManager.isExtensionAvailable(selector, modeConstant)
+            }.getOrDefault(false)
+            if (available) {
+                runCatching {
+                    val config = ExtensionSessionConfig(
+                        modeConstant,
+                        extensionsManager,
+                        preview,
+                        imageCapture,
+                    )
+                    provider.bindToLifecycle(lifecycleOwner, selector, config)
+                }.onSuccess { boundExtension = extension }
+                    .onFailure {
+                        Log.w(TAG, "Extension $extension session failed; plain bind.", it)
+                    }
+                    .getOrNull()
+            } else {
+                Log.d(TAG, "Extension $extension not available for selector; plain bind.")
+                null
+            }
+        } else {
+            null
+        }
+
+        val camera = extensionCamera
+            ?: provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
         boundCamera = camera
         camera.cameraInfo.zoomState.observeForever(zoomObserver)
         camera.cameraInfo.exposureState.observeForever(exposureObserver)
         camera.cameraInfo.torchState.observeForever(torchObserver)
         _hasFlashUnit.value = camera.cameraInfo.hasFlashUnit()
+        _activeExtension.value = boundExtension
         _activeFacing.value = facing
         _isBound.value = true
-        Log.d(TAG, "Bound camera facing=$facing rotation=$targetRotation")
+        Log.d(
+            TAG,
+            "Bound camera facing=$facing rotation=$targetRotation " +
+                "extension=$boundExtension ultraHdr=$useUltraHdr",
+        )
+    }
+
+    private fun buildImageCapture(outputFormat: Int): ImageCapture =
+        ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setFlashMode(flashConstant(_flashMode.value))
+            .setOutputFormat(outputFormat)
+            .build()
+
+    /** Whether this camera can emit JPEG_R Ultra HDR stills (CameraX 1.4+). */
+    private fun isUltraHdrSupported(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+    ): Boolean = runCatching {
+        val info = provider.getCameraInfo(selector)
+        ImageCapture.getImageCaptureCapabilities(info)
+            .supportedOutputFormats
+            .contains(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
+    }.getOrDefault(false)
+
+    /** Process-wide ExtensionsManager (suspend getInstance, cached). */
+    private suspend fun awaitExtensionsManager(
+        provider: ProcessCameraProvider,
+    ): ExtensionsManager? {
+        extensionsManager?.let { return it }
+        return runCatching { ExtensionsManager.getInstance(context, provider) }
+            .onFailure { Log.w(TAG, "ExtensionsManager unavailable; plain binds only.", it) }
+            .getOrNull()
+            ?.also { extensionsManager = it }
     }
 
     override fun setTargetRotation(rotation: Int) {
@@ -311,11 +429,7 @@ class AndroidCameraController @Inject constructor(
 
     override fun setFlashMode(mode: CaptureFlashMode) {
         _flashMode.value = mode
-        imageCapture.flashMode = when (mode) {
-            CaptureFlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
-            CaptureFlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
-            CaptureFlashMode.ON -> ImageCapture.FLASH_MODE_ON
-        }
+        imageCapture.flashMode = flashConstant(mode)
     }
 
     override fun setExposureCompensationIndex(index: Int) {
@@ -373,6 +487,7 @@ class AndroidCameraController @Inject constructor(
         _isBound.value = false
         _hasFlashUnit.value = false
         _torchEnabled.value = false
+        _activeExtension.value = VendorExtension.NONE
     }
 
     private fun stopObservingControls() {
@@ -381,6 +496,19 @@ class AndroidCameraController @Inject constructor(
         info?.exposureState?.removeObserver(exposureObserver)
         info?.torchState?.removeObserver(torchObserver)
         boundCamera = null
+    }
+
+    private fun flashConstant(mode: CaptureFlashMode): Int = when (mode) {
+        CaptureFlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+        CaptureFlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+        CaptureFlashMode.ON -> ImageCapture.FLASH_MODE_ON
+    }
+
+    private fun extensionConstant(extension: VendorExtension): Int = when (extension) {
+        VendorExtension.NONE -> ExtensionMode.AUTO
+        VendorExtension.NIGHT -> ExtensionMode.NIGHT
+        VendorExtension.HDR -> ExtensionMode.HDR
+        VendorExtension.BOKEH -> ExtensionMode.BOKEH
     }
 
     /**

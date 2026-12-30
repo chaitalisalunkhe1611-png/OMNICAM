@@ -25,14 +25,20 @@ import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
 import org.omnicam.camera.CaptureFlashMode
+import org.omnicam.camera.VendorExtension
 import org.omnicam.profiler.DeviceProfileBuildPhase
 import org.omnicam.profiler.DeviceProfilerRepository
+import org.omnicam.profiler.model.BenchmarkResults
 import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceProfile
 import org.omnicam.profiler.model.HardwareLevel
 import org.omnicam.profiler.model.LensFacing
 import org.omnicam.profiler.model.LensLabel
 import org.omnicam.profiler.model.SystemInfo
+import org.omnicam.settings.model.CaptureEngine
+import org.omnicam.settings.model.CapturePlan
+import org.omnicam.settings.model.ExtensionMode
+import org.omnicam.settings.model.OutputFormat
 import org.omnicam.storage.InsufficientStorageException
 import org.omnicam.storage.JpegToSave
 import org.omnicam.storage.MediaStoreWriter
@@ -68,6 +74,7 @@ class CameraViewModelTest {
         override val maxZoomRatio = MutableStateFlow(10.0f)
         override val isBound = MutableStateFlow(false)
         override val activeFacing = MutableStateFlow<CameraLensFacing?>(null)
+        override val activeExtension = MutableStateFlow(VendorExtension.NONE)
         override val flashMode = MutableStateFlow(CaptureFlashMode.AUTO)
         override val hasFlashUnit = MutableStateFlow(true)
         override val exposureIndex = MutableStateFlow(0)
@@ -80,6 +87,9 @@ class CameraViewModelTest {
         var failBind = false
         var boundCameraId: String? = null
         var bindByIdSucceeds = true
+        var extensionAvailable = true
+        var lastExtension: VendorExtension = VendorExtension.NONE
+        var lastUltraHdr = false
         var lastSetZoomRatio: Float? = null
         var flashModesSet = mutableListOf<CaptureFlashMode>()
         var jpegBytes: ByteArray = byteArrayOf(1, 2, 3)
@@ -90,11 +100,18 @@ class CameraViewModelTest {
             lifecycleOwner: LifecycleOwner,
             facing: CameraLensFacing,
             targetRotation: Int,
+            extension: VendorExtension,
+            ultraHdr: Boolean,
         ) {
             bindCount += 1
+            lastExtension = extension
+            lastUltraHdr = ultraHdr
             if (failBind) throw IllegalStateException("no camera")
             boundFacing = facing
             activeFacing.value = facing
+            activeExtension.value =
+                if (extension != VendorExtension.NONE && extensionAvailable) extension
+                else VendorExtension.NONE
             isBound.value = true
         }
 
@@ -103,11 +120,18 @@ class CameraViewModelTest {
             cameraId: String,
             facing: CameraLensFacing,
             targetRotation: Int,
+            extension: VendorExtension,
+            ultraHdr: Boolean,
         ): Boolean {
+            lastExtension = extension
+            lastUltraHdr = ultraHdr
             if (!bindByIdSucceeds) return false
             boundCameraId = cameraId
             boundFacing = facing
             activeFacing.value = facing
+            activeExtension.value =
+                if (extension != VendorExtension.NONE && extensionAvailable) extension
+                else VendorExtension.NONE
             isBound.value = true
             return true
         }
@@ -185,13 +209,18 @@ class CameraViewModelTest {
         label: LensLabel = LensLabel.WIDE,
         focal: Double = 24.0,
         isLogical: Boolean = false,
+        hardwareLevel: HardwareLevel = HardwareLevel.LEVEL_3,
+        supportsUltraHdr: Boolean = false,
+        supportsRaw: Boolean = false,
     ) = CameraSensorProfile(
         id = id,
         isLogical = isLogical,
         facing = facing,
-        hardwareLevel = HardwareLevel.LEVEL_3,
+        hardwareLevel = hardwareLevel,
         focalLength35mmEq = focal,
         lensLabel = label,
+        supportsUltraHdr = supportsUltraHdr,
+        supportsRaw = supportsRaw,
     )
 
     private fun profileWithTripleBackAndFront() = DeviceProfile(
@@ -210,6 +239,52 @@ class CameraViewModelTest {
             camera(id = "2", label = LensLabel.TELE, focal = 72.0),
             camera(id = "5", facing = LensFacing.FRONT, label = LensLabel.FRONT, focal = 25.0),
         ),
+    )
+
+    private fun pixelProfile() = DeviceProfile(
+        buildFingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
+        profiledAtEpochMs = 1_700_000_000_000L,
+        deviceTier = 3,
+        system = SystemInfo(
+            apiLevel = 36,
+            mediaPerformanceClass = 35,
+            totalRamMb = 12288,
+            isLowRamDevice = false,
+        ),
+        benchmarks = BenchmarkResults(storageWriteMBps = 400.0),
+        cameras = listOf(
+            camera(
+                id = "1",
+                label = LensLabel.WIDE,
+                focal = 24.0,
+                supportsUltraHdr = true,
+                supportsRaw = true,
+            ),
+        ),
+    )
+
+    private fun legacyProfile() = DeviceProfile(
+        buildFingerprint = "motorola/ellis/ellis:11/RT/123:user/release-keys",
+        profiledAtEpochMs = 1_700_000_000_000L,
+        deviceTier = 0,
+        system = SystemInfo(
+            apiLevel = 30,
+            mediaPerformanceClass = 0,
+            totalRamMb = 2048,
+            isLowRamDevice = true,
+        ),
+        cameras = listOf(
+            camera(
+                id = "0",
+                label = LensLabel.WIDE,
+                focal = 26.0,
+                hardwareLevel = HardwareLevel.LEGACY,
+            ),
+        ),
+    )
+
+    private fun burstProfile() = pixelProfile().copy(
+        benchmarks = BenchmarkResults(storageWriteMBps = 400.0, useVulkanCompute = true),
     )
 
     private fun viewModel(
@@ -408,5 +483,160 @@ class CameraViewModelTest {
         viewModel.releaseCamera()
 
         assertTrue(controller.released)
+    }
+
+    @Test
+    fun bindCamera_pixelProfile_appliesUltraHdrPlan() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(pixelProfile()),
+        )
+        advanceUntilIdle()
+
+        viewModel.bindCamera(FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        assertTrue(controller.lastUltraHdr)
+        assertEquals(VendorExtension.NONE, controller.lastExtension)
+        assertEquals(
+            OutputFormat.JPEG_ULTRA_HDR,
+            viewModel.uiState.value.activePlan?.outputFormat,
+        )
+        assertEquals(
+            "AUTO \u2022 ULTRA HDR",
+            planStatusText(
+                viewModel.uiState.value.activePlan,
+                viewModel.uiState.value.extensionOverride,
+                controller.activeExtension.value,
+            ),
+        )
+    }
+
+    @Test
+    fun bindCamera_legacyProfile_staysPlainJpeg() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(legacyProfile()),
+        )
+        advanceUntilIdle()
+
+        viewModel.bindCamera(FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        assertFalse(controller.lastUltraHdr)
+        assertEquals(OutputFormat.JPEG, viewModel.uiState.value.activePlan?.outputFormat)
+    }
+
+    @Test
+    fun cycleExtensionOverride_rebindsActiveLensWithForcedExtension() =
+        runTest(testDispatcher.scheduler) {
+            val (viewModel, controller, _) = viewModel(
+                repository = FakeRepository(pixelProfile()),
+            )
+            val owner = FakeLifecycleOwner()
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.extensionOverride)
+
+            viewModel.cycleExtensionOverride(owner, targetRotation = 0)
+            advanceUntilIdle()
+            assertEquals(ExtensionMode.NIGHT, viewModel.uiState.value.extensionOverride)
+            assertEquals(VendorExtension.NIGHT, controller.lastExtension)
+            assertEquals(VendorExtension.NIGHT, controller.activeExtension.value)
+
+            viewModel.cycleExtensionOverride(owner, targetRotation = 0)
+            advanceUntilIdle()
+            assertEquals(ExtensionMode.HDR, viewModel.uiState.value.extensionOverride)
+
+            viewModel.cycleExtensionOverride(owner, targetRotation = 0)
+            advanceUntilIdle()
+            assertEquals(ExtensionMode.BOKEH, viewModel.uiState.value.extensionOverride)
+
+            viewModel.cycleExtensionOverride(owner, targetRotation = 0)
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.extensionOverride)
+            assertEquals(VendorExtension.NONE, controller.lastExtension)
+        }
+
+    @Test
+    fun takePhoto_ultraHdrPlan_marksBytesVerbatim() = runTest(testDispatcher.scheduler) {
+        val (viewModel, _, writer) = viewModel(
+            repository = FakeRepository(pixelProfile()),
+        )
+        advanceUntilIdle()
+
+        viewModel.takePhoto()
+        advanceUntilIdle()
+
+        assertEquals(1, writer.saveCount)
+        assertTrue(writer.saved?.isUltraHdr == true)
+        assertNull(writer.saved?.burstIndex)
+    }
+
+    @Test
+    fun takePhoto_burstPlan_capturesEveryFrame() = runTest(testDispatcher.scheduler) {
+        val (viewModel, _, writer) = viewModel(
+            repository = FakeRepository(burstProfile()),
+        )
+        advanceUntilIdle()
+
+        viewModel.takePhoto()
+        advanceUntilIdle()
+
+        assertEquals(8, writer.saveCount)
+        assertEquals(8, writer.saved?.burstIndex)
+        assertEquals("Saved 8 photos", viewModel.uiState.value.noticeMessage)
+        assertFalse(viewModel.uiState.value.isCapturing)
+    }
+
+    @Test
+    fun planStatusText_formatsModeAndOutput() {
+        fun plan(extension: ExtensionMode, output: OutputFormat) = CapturePlan(
+            engine = CaptureEngine.CAMERAX,
+            extensionMode = extension,
+            resolution = null,
+            outputFormat = output,
+            burstFrameCount = 1,
+            capIsoAtAnalogMax = false,
+            disableImageAnalysis = false,
+        )
+
+        assertEquals(
+            "AUTO \u2022 JPEG",
+            planStatusText(plan(ExtensionMode.NONE, OutputFormat.JPEG), null, VendorExtension.NONE),
+        )
+        assertEquals(
+            "AUTO \u2022 ULTRA HDR",
+            planStatusText(
+                plan(ExtensionMode.NONE, OutputFormat.JPEG_ULTRA_HDR),
+                null,
+                VendorExtension.NONE,
+            ),
+        )
+        assertEquals(
+            "HDR \u2022 JPEG",
+            planStatusText(plan(ExtensionMode.HDR, OutputFormat.JPEG), null, VendorExtension.HDR),
+        )
+        assertEquals(
+            "NIGHT \u2022 JPEG",
+            planStatusText(
+                plan(ExtensionMode.NONE, OutputFormat.JPEG),
+                ExtensionMode.NIGHT,
+                VendorExtension.NIGHT,
+            ),
+        )
+        assertEquals(
+            "AUTO \u2022 JPEG",
+            planStatusText(
+                plan(ExtensionMode.NONE, OutputFormat.JPEG),
+                ExtensionMode.NIGHT,
+                VendorExtension.NONE,
+            ),
+        )
+        assertEquals(
+            "AUTO \u2022 RAW+JPEG",
+            planStatusText(
+                plan(ExtensionMode.NONE, OutputFormat.RAW_PLUS_JPEG),
+                null,
+                VendorExtension.NONE,
+            ),
+        )
     }
 }

@@ -26,6 +26,10 @@ class JpegToSave(
     val bytes: ByteArray,
     val capturedAtEpochMs: Long,
     val isFrontCamera: Boolean,
+    /** Ultra HDR (JPEG_R) bytes must be written verbatim: EXIF rewrites can drop the gainmap. */
+    val isUltraHdr: Boolean = false,
+    /** 1-based index within a burst; null for single captures. */
+    val burstIndex: Int? = null,
 )
 
 /** Thrown when the device has too little free space to save a photo safely. */
@@ -68,7 +72,7 @@ class AndroidMediaStoreWriter @Inject constructor(
     private fun saveModern(jpeg: JpegToSave): SavedPhoto {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, displayNameFor(jpeg.capturedAtEpochMs))
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayNameFor(jpeg.capturedAtEpochMs, jpeg.burstIndex))
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(
                 MediaStore.Images.Media.RELATIVE_PATH,
@@ -110,7 +114,7 @@ class AndroidMediaStoreWriter @Inject constructor(
         val directory = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             ?: throw StorageWriteException("No external pictures directory available")
         directory.mkdirs()
-        val file = File(directory, displayNameFor(jpeg.capturedAtEpochMs))
+        val file = File(directory, displayNameFor(jpeg.capturedAtEpochMs, jpeg.burstIndex))
         file.writeBytes(jpeg.bytes)
         applyExifToFile(file, jpeg)
 
@@ -139,6 +143,10 @@ class AndroidMediaStoreWriter @Inject constructor(
     }
 
     private fun applyExifToFd(fileDescriptor: java.io.FileDescriptor, jpeg: JpegToSave) {
+        if (jpeg.isUltraHdr) {
+            Log.d(TAG, "Ultra HDR capture: writing bytes verbatim (gainmap preserved).")
+            return
+        }
         runCatching {
             val exif = ExifInterface(fileDescriptor)
             applyExifTags(exif, jpeg)
@@ -149,6 +157,10 @@ class AndroidMediaStoreWriter @Inject constructor(
     }
 
     private fun applyExifToFile(file: File, jpeg: JpegToSave) {
+        if (jpeg.isUltraHdr) {
+            Log.d(TAG, "Ultra HDR capture: writing bytes verbatim (gainmap preserved).")
+            return
+        }
         runCatching {
             val exif = ExifInterface(file)
             applyExifTags(exif, jpeg)
@@ -208,9 +220,10 @@ internal fun orientationTagForDegrees(degrees: Int): Int {
     }
 }
 
-internal fun displayNameFor(epochMs: Long): String {
+internal fun displayNameFor(epochMs: Long, burstIndex: Int? = null): String {
     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(epochMs))
-    return "omnicam_IMG_$stamp.jpg"
+    val burstSuffix = burstIndex?.let { "_burst" + it.toString().padStart(2, '0') } ?: ""
+    return "omnicam_IMG_$stamp$burstSuffix.jpg"
 }
 
 internal fun formatExifDateTime(epochMs: Long): String =
