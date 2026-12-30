@@ -265,7 +265,67 @@ in < 20 ms.
 - No compile check possible in this sandbox (no JDK/Android SDK) — first Android
   Studio sync is the real build verification.
 
+## Milestone 4 — Quirks DB & Settings Engine ✅ (code complete)
+
+Verification target (DESIGN.md §9): 100% JVM unit tests pass across Tier 0–3 fixtures.
+
+### What was built
+
+- **Offline quirks database** (`device-profiler/src/main/assets/device_quirks.json`,
+  the three §7 entries verbatim) with:
+  - Serializable models + pure matcher (`QuirkMatcher`): manufacturer (case-insensitive),
+    model list, device codename, API window, and per-camera facing/label scoping.
+  - `QuirkApplier`: device-level quirks apply to all cameras, scoped quirks only to
+    matching cameras; `disableExtensions` are stripped during profiling and every
+    applied quirk ID is recorded in `CameraSensorProfile.appliedQuirks`. The other
+    actions (`forceCameraXOnly`, `stripTrailingJpegZeroBytes`, `warnOnRawCapture`)
+    are parsed and recorded now, and consumed by their milestones (M8/M5/M10) —
+    MVP is CameraX-only by construction, so `forceCameraXOnly` already holds.
+  - `AssetsQuirksLoader` reads the asset at audit time; any failure degrades to an
+    empty quirk list. Wired into `AndroidDeviceCapabilityProfiler`.
+- **Settings Engine** (`:settings-engine`, pure Kotlin, zero Android deps):
+  `SettingsEngine.computeCapturePlan(profile, camera, scene, thermal, memory, mode)`
+  implementing the §4 pseudocode verbatim — safety-first thermal/memory tier
+  downgrades, extension selection (NIGHT/HDR at tier ≤ 1, BOKEH portrait at any tier),
+  Ultra HDR / RAW+JPEG output formats, `disableImageAnalysis` while an extension runs,
+  and the Vulkan burst branch kept inert until the v2 profiler sets
+  `useVulkanCompute`. `computeVideoPlan` (called but undefined in the pseudocode) is
+  synthesized from the §4 matrix: per-tier FPS/resolution-ceiling/codec/bitrate,
+  10-bit HLG when the camera advertises it, preview stabilization and Hardware
+  Low-Light Boost gating, plus a measured-storage guard that forces entry-level
+  video below 150 MB/s. `CapturePlan`/`SceneContext`/`ThermalState`/`MemoryState`
+  models live in `settings/model/`; the `ThermalGovernor` poller itself is M11.
+- **Tests** (36 new): `SettingsEngineTest` (28) drives the §8 JSON fixtures —
+  `fixture_moto_g04_legacy.json` (tier 0), `fixture_galaxy_a52s_limited.json`
+  (tier 1, post-quirk extensions), `fixture_pixel_10_pro_level3.json` (tier 3) —
+  plus thermal/memory downgrade variants, the storage video guard, and the sealed
+  Vulkan branch. `QuirksDatabaseTest` (8) covers parsing, matcher windows/scoping,
+  and applier behavior (extension stripping, per-camera scoping, untouched
+  non-matching devices).
+
+### Try it
+
+- JVM tests (the M4 verification): `./gradlew testFossDebugUnitTest` — settings
+  engine tests run entirely on the JVM against the fixtures.
+- On a phone whose model matches a quirk (e.g. Galaxy A52s SM-A528B), the first
+  audit's logcat JSON now shows `appliedQuirks` and stripped `extensions` on the
+  affected cameras; clear app data first if an M3 cache already exists for the
+  fingerprint (or wait for the M5 "Re-Benchmark" button).
+
+### Known limits of M4
+
+- Photo `resolution` passes through the profile's maximum JPEG size; the matrix's
+  "≤12 MP" tier-0/1 ceilings need the live CameraX size list and land with capture
+  size negotiation in M6. Video resolutions are tier ceilings clamped by the
+  profile maximum, likewise resolved exactly in M9.
+- Noise-reduction column of the §4 matrix is not a `CapturePlan` field (the
+  pseudocode omits it); MVP leaves NR to the HAL/extensions.
+- The shipped quirks DB contains only the three design-documented entries; new
+  device quirks are added by appending JSON entries (no code change needed).
+- No compile check possible in this sandbox (no JDK/Android SDK) — first Android
+  Studio sync is the real build verification.
+
 ### Next
 
-M4 — Quirks DB & Settings Engine (`device_quirks.json` loader + pure-Kotlin
-`SettingsEngine` rule matrix).
+M5 — First-Launch Scanning UI & Diagnostics (`ScanningScreen` onboarding +
+`DiagnosticsScreen` hardware report + JSON export).

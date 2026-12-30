@@ -7,12 +7,14 @@ import dagger.hilt.components.SingletonComponent
 import org.omnicam.profiler.AndroidDeviceCapabilityProfiler
 import org.omnicam.profiler.AndroidDeviceEnvironmentProvider
 import org.omnicam.profiler.AndroidStorageBenchmark
+import org.omnicam.profiler.AssetsQuirksLoader
 import org.omnicam.profiler.DefaultDeviceProfilerRepository
 import org.omnicam.profiler.DeviceCapabilityProfiler
 import org.omnicam.profiler.DeviceEnvironmentProvider
 import org.omnicam.profiler.DeviceProfileCache
 import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.profiler.FileDeviceProfileCache
+import org.omnicam.profiler.QuirksLoader
 import org.omnicam.profiler.StorageBenchmark
 import javax.inject.Singleton
 
@@ -49,4 +51,10 @@ abstract class ProfilerModule {
     abstract fun bindDeviceProfilerRepository(
         impl: DefaultDeviceProfilerRepository,
     ): DeviceProfilerRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindQuirksLoader(
+        impl: AssetsQuirksLoader,
+    ): QuirksLoader
 }

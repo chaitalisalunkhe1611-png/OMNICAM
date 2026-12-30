@@ -45,6 +45,7 @@ import javax.inject.Singleton
 class AndroidDeviceCapabilityProfiler @Inject constructor(
     @ApplicationContext private val context: Context,
     private val environmentProvider: DeviceEnvironmentProvider,
+    private val quirksLoader: QuirksLoader,
 ) : DeviceCapabilityProfiler {
 
     private val profileJson = Json {
@@ -71,6 +72,14 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             cameraManager?.let { auditCamera(it, id, extensionsById[id].orEmpty()) }
         }
 
+        // M4: apply the offline quirks database (extension disabling + audit trail).
+        val quirks = runCatching { quirksLoader.loadQuirks() }.getOrDefault(emptyList())
+        val finalCameras = if (quirks.isEmpty() || environment == null) {
+            cameras
+        } else {
+            QuirkApplier.apply(cameras, quirks, environment)
+        }
+
         val system = SystemInfo(
             apiLevel = environment?.apiLevel ?: Build.VERSION.SDK_INT,
             mediaPerformanceClass = environment?.mediaPerformanceClass ?: 0,
@@ -85,7 +94,7 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
                 ?: Build.FINGERPRINT.orEmpty(),
             profiledAtEpochMs = System.currentTimeMillis(),
             deviceTier = DeviceTierCalculator.compute(
-                cameras = cameras,
+                cameras = finalCameras,
                 totalRamMb = system.totalRamMb,
                 isLowRamDevice = system.isLowRamDevice,
                 mediaPerformanceClass = system.mediaPerformanceClass,
@@ -94,7 +103,7 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             ),
             system = system,
             benchmarks = BenchmarkResults(),
-            cameras = cameras,
+            cameras = finalCameras,
         )
         logProfileJson(profile)
         return profile
