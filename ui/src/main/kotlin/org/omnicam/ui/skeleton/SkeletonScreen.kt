@@ -191,7 +191,7 @@ fun SkeletonScreen(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = "Live viewfinder with tap-to-focus, pinch-to-zoom and tap-direct auto capture into the gallery.",
+                        text = "Live viewfinder with lens pills (0.6x/1x/3x), tap-to-focus, pinch-to-zoom, flash control and one-tap auto capture.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

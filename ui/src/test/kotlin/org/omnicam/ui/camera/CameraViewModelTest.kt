@@ -24,11 +24,21 @@ import org.junit.Test
 import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
+import org.omnicam.camera.CaptureFlashMode
+import org.omnicam.profiler.DeviceProfileBuildPhase
+import org.omnicam.profiler.DeviceProfilerRepository
+import org.omnicam.profiler.model.CameraSensorProfile
+import org.omnicam.profiler.model.DeviceProfile
+import org.omnicam.profiler.model.HardwareLevel
+import org.omnicam.profiler.model.LensFacing
+import org.omnicam.profiler.model.LensLabel
+import org.omnicam.profiler.model.SystemInfo
 import org.omnicam.storage.InsufficientStorageException
 import org.omnicam.storage.JpegToSave
 import org.omnicam.storage.MediaStoreWriter
 import org.omnicam.storage.SavedPhoto
 import org.omnicam.storage.StorageWriteException
+import kotlin.math.abs
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CameraViewModelTest {
@@ -58,10 +68,20 @@ class CameraViewModelTest {
         override val maxZoomRatio = MutableStateFlow(10.0f)
         override val isBound = MutableStateFlow(false)
         override val activeFacing = MutableStateFlow<CameraLensFacing?>(null)
+        override val flashMode = MutableStateFlow(CaptureFlashMode.AUTO)
+        override val hasFlashUnit = MutableStateFlow(true)
+        override val exposureIndex = MutableStateFlow(0)
+        override val exposureRange = MutableStateFlow(0..0)
+        override val exposureStep = MutableStateFlow(0.33f)
+        override val torchEnabled = MutableStateFlow(false)
 
         var boundFacing: CameraLensFacing? = null
         var bindCount = 0
         var failBind = false
+        var boundCameraId: String? = null
+        var bindByIdSucceeds = true
+        var lastSetZoomRatio: Float? = null
+        var flashModesSet = mutableListOf<CaptureFlashMode>()
         var jpegBytes: ByteArray = byteArrayOf(1, 2, 3)
         var captureFailure: Throwable? = null
         var released = false
@@ -78,12 +98,40 @@ class CameraViewModelTest {
             isBound.value = true
         }
 
+        override suspend fun bindToCameraId(
+            lifecycleOwner: LifecycleOwner,
+            cameraId: String,
+            facing: CameraLensFacing,
+            targetRotation: Int,
+        ): Boolean {
+            if (!bindByIdSucceeds) return false
+            boundCameraId = cameraId
+            boundFacing = facing
+            activeFacing.value = facing
+            isBound.value = true
+            return true
+        }
+
         override fun setTargetRotation(rotation: Int) = Unit
 
         override fun tapToFocus(x: Float, y: Float, widthPx: Float, heightPx: Float) = Unit
 
         override fun setZoomRatio(ratio: Float) {
-            zoomRatio.value = ratio.coerceIn(minZoomRatio.value, maxZoomRatio.value)
+            lastSetZoomRatio = ratio.coerceIn(minZoomRatio.value, maxZoomRatio.value)
+            zoomRatio.value = lastSetZoomRatio!!
+        }
+
+        override fun setFlashMode(mode: CaptureFlashMode) {
+            flashModesSet += mode
+            flashMode.value = mode
+        }
+
+        override fun setExposureCompensationIndex(index: Int) {
+            exposureIndex.value = index.coerceIn(exposureRange.value.first, exposureRange.value.last)
+        }
+
+        override fun setTorchEnabled(enabled: Boolean) {
+            torchEnabled.value = enabled
         }
 
         override suspend fun captureJpegBytes(): ByteArray {
@@ -116,14 +164,63 @@ class CameraViewModelTest {
         }
     }
 
+    private class FakeRepository(
+        profile: DeviceProfile? = null,
+    ) : DeviceProfilerRepository {
+        override val profileFlow: StateFlow<DeviceProfile?> = MutableStateFlow(profile)
+        override val buildPhaseFlow: StateFlow<DeviceProfileBuildPhase> =
+            MutableStateFlow(DeviceProfileBuildPhase.DONE)
+
+        override suspend fun cachedProfileIfValid(): DeviceProfile? = profileFlow.value
+
+        override suspend fun loadProfile(forceRefresh: Boolean): DeviceProfile =
+            profileFlow.value ?: throw IllegalStateException("no profile")
+
+        override suspend fun refresh(): DeviceProfile = loadProfile(forceRefresh = true)
+    }
+
+    private fun camera(
+        id: String,
+        facing: LensFacing = LensFacing.BACK,
+        label: LensLabel = LensLabel.WIDE,
+        focal: Double = 24.0,
+        isLogical: Boolean = false,
+    ) = CameraSensorProfile(
+        id = id,
+        isLogical = isLogical,
+        facing = facing,
+        hardwareLevel = HardwareLevel.LEVEL_3,
+        focalLength35mmEq = focal,
+        lensLabel = label,
+    )
+
+    private fun profileWithTripleBackAndFront() = DeviceProfile(
+        buildFingerprint = "google/tegu/tegu:17/XYZ/123:user/release-keys",
+        profiledAtEpochMs = 1_700_000_000_000L,
+        deviceTier = 3,
+        system = SystemInfo(
+            apiLevel = 36,
+            mediaPerformanceClass = 35,
+            totalRamMb = 12288,
+            isLowRamDevice = false,
+        ),
+        cameras = listOf(
+            camera(id = "0", label = LensLabel.UW, focal = 13.0),
+            camera(id = "1", label = LensLabel.WIDE, focal = 24.0),
+            camera(id = "2", label = LensLabel.TELE, focal = 72.0),
+            camera(id = "5", facing = LensFacing.FRONT, label = LensLabel.FRONT, focal = 25.0),
+        ),
+    )
+
     private fun viewModel(
         controller: FakeCameraController = FakeCameraController(),
         writer: FakeMediaStoreWriter = FakeMediaStoreWriter(),
+        repository: FakeRepository = FakeRepository(),
     ): Triple<CameraViewModel, FakeCameraController, FakeMediaStoreWriter> =
-        Triple(CameraViewModel(controller, writer), controller, writer)
+        Triple(CameraViewModel(controller, writer, repository), controller, writer)
 
     @Test
-    fun bindCamera_bindsBackCameraByDefault() = runTest {
+    fun bindCamera_bindsBackCameraByDefault() = runTest(testDispatcher.scheduler) {
         val (viewModel, controller, _) = viewModel()
         viewModel.bindCamera(FakeLifecycleOwner(), targetRotation = 0)
         advanceUntilIdle()
@@ -135,7 +232,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun bindCamera_failure_setsBindError() = runTest {
+    fun bindCamera_failure_setsBindError() = runTest(testDispatcher.scheduler) {
         val controller = FakeCameraController().apply { failBind = true }
         val (viewModel, _, _) = viewModel(controller = controller)
 
@@ -147,21 +244,93 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun flipCamera_switchesToFrontAndRebinds() = runTest {
-        val (viewModel, controller, _) = viewModel()
-        val owner = FakeLifecycleOwner()
-
-        viewModel.bindCamera(owner, targetRotation = 0)
+    fun profilePopulatesBackLensPillsWithMainSelected() = runTest(testDispatcher.scheduler) {
+        val (viewModel, _, _) = viewModel(
+            repository = FakeRepository(profileWithTripleBackAndFront()),
+        )
         advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(listOf("0.5x", "1x", "3x"), state.lensOptions.map { it.pillLabel })
+        assertEquals("1", state.activeLens?.cameraId)
+        assertTrue(state.activeLens?.isMain == true)
+    }
+
+    @Test
+    fun selectLens_physicalBindSuccess_usesPhysicalBackend() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(profileWithTripleBackAndFront()),
+        )
+        advanceUntilIdle()
+        val tele = viewModel.uiState.value.lensOptions.first { it.lensLabel == LensLabel.TELE }
+
+        viewModel.selectLens(tele, FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        assertEquals("2", controller.boundCameraId)
+        assertEquals(LensBackend.PHYSICAL, viewModel.uiState.value.lensBackend)
+        assertEquals("2", viewModel.uiState.value.activeLens?.cameraId)
+        assertEquals(1.0f, controller.lastSetZoomRatio)
+    }
+
+    @Test
+    fun selectLens_physicalBindFails_fallsBackToZoomOnLogicalCamera() = runTest(testDispatcher.scheduler) {
+        val controller = FakeCameraController().apply { bindByIdSucceeds = false }
+        val (viewModel, _, _) = viewModel(
+            controller = controller,
+            repository = FakeRepository(profileWithTripleBackAndFront()),
+        )
+        advanceUntilIdle()
+        val tele = viewModel.uiState.value.lensOptions.first { it.lensLabel == LensLabel.TELE }
+
+        viewModel.selectLens(tele, FakeLifecycleOwner(), targetRotation = 0)
+        advanceUntilIdle()
+
+        assertEquals(LensBackend.ZOOM_FALLBACK, viewModel.uiState.value.lensBackend)
+        assertEquals("2", viewModel.uiState.value.activeLens?.cameraId)
+        assertEquals(CameraLensFacing.BACK, controller.boundFacing)
+        assertTrue(abs((controller.lastSetZoomRatio ?: -1f) - 3.0f) < 0.001f)
+    }
+
+    @Test
+    fun flipCamera_switchesToFrontLensOptions() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(
+            repository = FakeRepository(profileWithTripleBackAndFront()),
+        )
+        val owner = FakeLifecycleOwner()
+        advanceUntilIdle()
+
         viewModel.flipCamera(owner, targetRotation = 0)
         advanceUntilIdle()
 
-        assertEquals(CameraLensFacing.FRONT, viewModel.uiState.value.facing)
+        val state = viewModel.uiState.value
+        assertEquals(CameraLensFacing.FRONT, state.facing)
+        assertEquals(1, state.lensOptions.size)
+        assertEquals("5", state.activeLens?.cameraId)
         assertEquals(CameraLensFacing.FRONT, controller.boundFacing)
     }
 
     @Test
-    fun takePhoto_success_savesBytesAndReportsPhoto() = runTest {
+    fun cycleFlash_rotatesOffAutoOn() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel()
+        assertEquals(CaptureFlashMode.AUTO, viewModel.flashMode.value)
+
+        viewModel.cycleFlash()
+        assertEquals(CaptureFlashMode.ON, viewModel.flashMode.value)
+
+        viewModel.cycleFlash()
+        assertEquals(CaptureFlashMode.OFF, viewModel.flashMode.value)
+
+        viewModel.cycleFlash()
+        assertEquals(CaptureFlashMode.AUTO, viewModel.flashMode.value)
+        assertEquals(
+            listOf(CaptureFlashMode.ON, CaptureFlashMode.OFF, CaptureFlashMode.AUTO),
+            controller.flashModesSet,
+        )
+    }
+
+    @Test
+    fun takePhoto_success_savesBytesAndReportsPhoto() = runTest(testDispatcher.scheduler) {
         val controller = FakeCameraController().apply { jpegBytes = byteArrayOf(9, 8, 7) }
         val (viewModel, _, writer) = viewModel(controller = controller)
 
@@ -177,7 +346,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun takePhoto_captureFailure_setsErrorAndSkipsSave() = runTest {
+    fun takePhoto_captureFailure_setsErrorAndSkipsSave() = runTest(testDispatcher.scheduler) {
         val controller = FakeCameraController().apply {
             captureFailure = CameraCaptureException("boom")
         }
@@ -192,7 +361,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun takePhoto_insufficientStorage_surfacesMessage() = runTest {
+    fun takePhoto_insufficientStorage_surfacesMessage() = runTest(testDispatcher.scheduler) {
         val writer = FakeMediaStoreWriter().apply {
             failure = InsufficientStorageException("Only 12 MB free; need at least 100 MB to save a photo.")
         }
@@ -206,7 +375,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun takePhoto_storageWriteFailure_setsError() = runTest {
+    fun takePhoto_storageWriteFailure_setsError() = runTest(testDispatcher.scheduler) {
         val writer = FakeMediaStoreWriter().apply {
             failure = StorageWriteException("nope")
         }
@@ -222,7 +391,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun takePhoto_doubleShutterPress_savesOnce() = runTest {
+    fun takePhoto_doubleShutterPress_savesOnce() = runTest(testDispatcher.scheduler) {
         val (viewModel, _, writer) = viewModel()
 
         viewModel.takePhoto()
@@ -233,7 +402,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun releaseCamera_releasesController() = runTest {
+    fun releaseCamera_releasesController() = runTest(testDispatcher.scheduler) {
         val (viewModel, controller, _) = viewModel()
 
         viewModel.releaseCamera()

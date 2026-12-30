@@ -460,7 +460,69 @@ gesture implementation.
 - No compile check possible in this sandbox (no JDK/Android SDK) — first
   Android Studio sync is the real build verification.
 
+## M7 — Multi-Lens Switcher & Flash ✅
+
+Profile-driven lens pills (`0.6x | 1x | 3x`), flash cycle, and the
+manual-control groundwork (exposure compensation + control-state plumbing).
+Full Pro sliders (ISO/shutter/WB/MF via Camera2Interop V2) remain **M10**,
+per the milestone table.
+
+### What was built
+
+- **`:ui` `LensOptions` (pure)**: derives pills from `DeviceProfile` cameras
+  for the active facing — known-focal lenses only, one pill per label
+  (physical beats logical duplicates), main = `WIDE` (else focal closest to
+  24 mm), zoom ratios relative to main, captions rounded (`0.5x`, `1x`,
+  `2.5x`, `3x`), identical captions de-duplicated (non-macro wins).
+- **`:camera-core` lens binding**: `bindToCameraId()` filters CameraX infos
+  by exact `cameraId` (guarded by `availableCameraInfos`); returns `false`
+  instead of throwing when the OEM blocks the aux lens. Shared `bindLocked`
+  now also observes exposure + torch state and reports `hasFlashUnit`.
+  New state: `flashMode` (domain enum OFF/AUTO/ON), `exposureIndex/Range/
+  Step`, `torchEnabled`; setters `setFlashMode`,
+  `setExposureCompensationIndex`, `setTorchEnabled` (torch plumbed, UI in
+  a later milestone).
+- **`:ui` `CameraViewModel`**: collects `profileFlow` → lens pills for the
+  current facing (main pre-selected); `selectLens()` tries the exact ID,
+  falls back to facing-bind + equivalent zoom (`LensBackend` tracked);
+  flip re-derives options and selects the new facing's main lens;
+  `cycleFlash()` OFF→AUTO→ON; EV passthrough with controller clamping.
+- **`:ui` `CameraScreen`** (§6 layout): flash pill top-left (only with a
+  flash unit), center readout now `zoom · FACING · focalmm`, back in the
+  top-right slot, EV slider above the deck (only when the camera exposes a
+  range), "Nx digital zoom" caption when a pill fell back to cropping, lens
+  pills above the shutter row, flip at right (M6).
+- **Tests**: `LensOptionsTest` (8: triple-back pills/main, front single,
+  logical-vs-physical dedupe, no-WIDE main fallback, unknown-focal
+  exclusion, macro caption dedupe, null profile, caption formatting);
+  `CameraViewModelTest` +5 (profile pills, physical select, zoom fallback,
+  flip→front options, flash cycle). Suites: `:ui` 40, `:device-profiler`
+  78, `:settings-engine` 32, `:storage` +4 helpers.
+
+### Verify on device (Android Studio)
+
+1. Sync + build `fossDebug`. On a multi-lens phone: HOME → Open Camera.
+2. Pills match the phone's lenses (e.g. `0.5x | 1x | 3x`); tapping switches
+   lenses live — readout focal changes (acceptance: no viewfinder freeze);
+   a "digital zoom" caption means that lens ID was OEM-blocked and CameraX
+   cropped instead.
+3. Flash pill cycles AUTO→ON→OFF (hidden on flash-less front cameras);
+   EV slider brightens/darkens the preview across its range.
+4. Flip to front: single-lens (no pills), capture still saves upright.
+5. `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M7
+
+- No last-photo thumbnail yet (§6 deck slot) — needs a bitmap pipeline;
+  flip button keeps the right slot meanwhile.
+- Center auto-status pill (`AUTO • HDR`) waits for settings-engine wiring
+  (M8); ISO/shutter readouts need capture-result metadata (M10 groundwork
+  is the exposure/torch/flash state plumbing shipped here).
+- No compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification.
+
 ### Next
 
-M7 — Lens switcher & manual controls groundwork (logical-camera lens pills
-from the profile, exposure/ISO readouts) on top of the M6 viewfinder.
+M8 — Settings-engine-driven capture: `CapturePlan` wiring (extensions
+AUTO/NIGHT/HDR where advertised, Ultra HDR JPEG_R output settings, burst
+groundwork) decided per shot from profile + scene context.

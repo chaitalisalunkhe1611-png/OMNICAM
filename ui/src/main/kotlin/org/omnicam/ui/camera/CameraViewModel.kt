@@ -14,6 +14,9 @@ import kotlinx.coroutines.launch
 import org.omnicam.camera.CameraCaptureException
 import org.omnicam.camera.CameraController
 import org.omnicam.camera.CameraLensFacing
+import org.omnicam.camera.CaptureFlashMode
+import org.omnicam.profiler.DeviceProfilerRepository
+import org.omnicam.profiler.model.DeviceProfile
 import org.omnicam.storage.InsufficientStorageException
 import org.omnicam.storage.JpegToSave
 import org.omnicam.storage.MediaStoreWriter
@@ -21,7 +24,7 @@ import org.omnicam.storage.SavedPhoto
 import org.omnicam.storage.StorageWriteException
 import javax.inject.Inject
 
-/** UI state for the M6 auto-photo screen. */
+/** UI state for the auto-photo screen (M6 capture + M7 lens/flash). */
 data class CameraUiState(
     val facing: CameraLensFacing = CameraLensFacing.BACK,
     val isBinding: Boolean = false,
@@ -31,17 +34,26 @@ data class CameraUiState(
     val lastSavedPhoto: SavedPhoto? = null,
     /** Transient capture/save failure shown until dismissed. */
     val errorMessage: String? = null,
+    /** Verified lens pills for the current facing (empty until profiled). */
+    val lensOptions: List<CameraLensOption> = emptyList(),
+    /** Currently selected lens pill, or null while unknown. */
+    val activeLens: CameraLensOption? = null,
+    /** How [activeLens] was reached (exact ID vs zoom emulation). */
+    val lensBackend: LensBackend = LensBackend.ZOOM_FALLBACK,
 )
 
 /**
- * Drives the M6 camera screen: binds the [CameraController] to the screen's
- * lifecycle owner, flips between front/back cameras, and runs the
+ * Drives the auto-photo screen: binds the [CameraController] to the screen's
+ * lifecycle owner, switches physical lenses from the device profile
+ * (falling back to digital zoom when a lens ID cannot be bound), cycles the
+ * flash mode, adjusts exposure compensation, and runs the
  * capture → MediaStore-save pipeline on shutter presses.
  */
 @HiltViewModel
 class CameraViewModel @Inject constructor(
     private val cameraController: CameraController,
     private val mediaStoreWriter: MediaStoreWriter,
+    private val profilerRepository: DeviceProfilerRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(CameraUiState())
@@ -53,10 +65,35 @@ class CameraViewModel @Inject constructor(
     val zoomRatio: StateFlow<Float> = cameraController.zoomRatio
     val minZoomRatio: StateFlow<Float> = cameraController.minZoomRatio
     val maxZoomRatio: StateFlow<Float> = cameraController.maxZoomRatio
+    val flashMode: StateFlow<CaptureFlashMode> = cameraController.flashMode
+    val hasFlashUnit: StateFlow<Boolean> = cameraController.hasFlashUnit
+    val exposureIndex: StateFlow<Int> = cameraController.exposureIndex
+    val exposureRange: StateFlow<IntRange> = cameraController.exposureRange
+    val exposureStep: StateFlow<Float> = cameraController.exposureStep
+
+    private var latestProfile: DeviceProfile? = null
+
+    init {
+        viewModelScope.launch {
+            profilerRepository.profileFlow.collect { profile ->
+                latestProfile = profile
+                _uiState.update { state ->
+                    val options = lensOptionsFor(profile, state.facing)
+                    state.copy(
+                        lensOptions = options,
+                        activeLens = state.activeLens?.takeIf { active ->
+                            options.any { it.cameraId == active.cameraId }
+                        } ?: options.mainOrFirst(),
+                    )
+                }
+            }
+        }
+    }
 
     /**
-     * Binds (or rebinds) the camera for the current facing. Safe to call on
-     * every screen entry; duplicate in-flight binds are ignored.
+     * Binds (or rebinds) the camera for the current facing via the default
+     * CameraX selector. Safe to call on every screen entry; duplicate
+     * in-flight binds are ignored.
      */
     fun bindCamera(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
         if (_uiState.value.isBinding) return
@@ -65,7 +102,14 @@ class CameraViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 cameraController.bind(lifecycleOwner, facing, targetRotation)
-                _uiState.update { it.copy(isBinding = false, bindError = null) }
+                _uiState.update { state ->
+                    state.copy(
+                        isBinding = false,
+                        bindError = null,
+                        activeLens = state.lensOptions.mainOrFirst(),
+                        lensBackend = LensBackend.ZOOM_FALLBACK,
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -80,15 +124,71 @@ class CameraViewModel @Inject constructor(
         }
     }
 
-    /** Switches BACK <-> FRONT and rebinds immediately. */
+    /**
+     * Selects a lens pill: tries to bind the exact camera ID first; when
+     * CameraX cannot resolve it (OEM-blocked aux lens), falls back to the
+     * facing's default camera at the lens's equivalent zoom ratio.
+     */
+    fun selectLens(option: CameraLensOption, lifecycleOwner: LifecycleOwner, targetRotation: Int) {
+        val state = _uiState.value
+        if (state.isBinding) return
+        if (state.activeLens?.cameraId == option.cameraId) return
+        _uiState.update { it.copy(isBinding = true, bindError = null, errorMessage = null) }
+        viewModelScope.launch {
+            try {
+                val boundById = cameraController.bindToCameraId(
+                    lifecycleOwner = lifecycleOwner,
+                    cameraId = option.cameraId,
+                    facing = option.facing,
+                    targetRotation = targetRotation,
+                )
+                val backend = if (boundById) {
+                    cameraController.setZoomRatio(1.0f)
+                    LensBackend.PHYSICAL
+                } else {
+                    cameraController.bind(lifecycleOwner, option.facing, targetRotation)
+                    cameraController.setZoomRatio(option.zoomRatio)
+                    LensBackend.ZOOM_FALLBACK
+                }
+                _uiState.update {
+                    it.copy(
+                        isBinding = false,
+                        bindError = null,
+                        facing = option.facing,
+                        activeLens = option,
+                        lensBackend = backend,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBinding = false,
+                        bindError = "Could not switch to the ${option.pillLabel} lens.",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Switches BACK <-> FRONT, selecting that facing's main verified lens. */
     fun flipCamera(lifecycleOwner: LifecycleOwner, targetRotation: Int) {
-        val next = if (_uiState.value.facing == CameraLensFacing.BACK) {
+        val nextFacing = if (_uiState.value.facing == CameraLensFacing.BACK) {
             CameraLensFacing.FRONT
         } else {
             CameraLensFacing.BACK
         }
-        _uiState.update { it.copy(facing = next, errorMessage = null) }
-        bindCamera(lifecycleOwner, targetRotation)
+        val options = lensOptionsFor(latestProfile, nextFacing)
+        _uiState.update {
+            it.copy(facing = nextFacing, lensOptions = options, activeLens = null, errorMessage = null)
+        }
+        val defaultOption = options.mainOrFirst()
+        if (defaultOption != null) {
+            selectLens(defaultOption, lifecycleOwner, targetRotation)
+        } else {
+            bindCamera(lifecycleOwner, targetRotation)
+        }
     }
 
     /** Pushes a new display rotation (orientation change) into the use cases. */
@@ -104,6 +204,21 @@ class CameraViewModel @Inject constructor(
     /** Pinch-to-zoom target ratio (clamped by the controller). */
     fun setZoomRatio(ratio: Float) {
         cameraController.setZoomRatio(ratio)
+    }
+
+    /** Cycles the flash OFF -> AUTO -> ON -> OFF (DESIGN.md M7). */
+    fun cycleFlash() {
+        val next = when (cameraController.flashMode.value) {
+            CaptureFlashMode.OFF -> CaptureFlashMode.AUTO
+            CaptureFlashMode.AUTO -> CaptureFlashMode.ON
+            CaptureFlashMode.ON -> CaptureFlashMode.OFF
+        }
+        cameraController.setFlashMode(next)
+    }
+
+    /** Exposure compensation (EV) index; clamped by the controller. */
+    fun setExposureIndex(index: Int) {
+        cameraController.setExposureCompensationIndex(index)
     }
 
     /**
