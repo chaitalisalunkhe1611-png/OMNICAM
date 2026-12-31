@@ -42,10 +42,15 @@ jobs:
 
       - name: Build APK
         run: |
-          if [[ "${{ github.event.inputs.variant }}" == "all" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VARIANT="${{ github.event.inputs.variant }}"
+          else
+            VARIANT="fossDebug"
+          fi
+          if [[ "$VARIANT" == "all" ]]; then
             ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace
           else
-            ./gradlew assemble${{ github.event.inputs.variant }} --stacktrace
+            ./gradlew assemble${VARIANT} --stacktrace
           fi
 
       - name: Upload APK
