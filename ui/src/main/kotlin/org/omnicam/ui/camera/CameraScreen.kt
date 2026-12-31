@@ -152,7 +152,7 @@ fun CameraScreen(
                         }
                     }
                     .pointerInput(Unit) {
-                        detectTransformGestures { _, zoomChange, _, _ ->
+                        detectTransformGestures { _, _, zoomChange, _ ->
                             if (zoomChange != 1f) {
                                 val target = (currentZoom * zoomChange)
                                     .coerceIn(minZoom, maxZoom)
