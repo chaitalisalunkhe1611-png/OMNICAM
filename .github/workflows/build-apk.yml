@@ -1,0 +1,183 @@
+name: Build OmniCam APK
+
+on:
+  push:
+    branches:
+      - main
+      - arena/81254447-omnicam
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Build variant to assemble"
+        required: true
+        default: "fossDebug"
+        type: choice
+        options:
+          - fossDebug
+          - playDebug
+          - fossRelease
+          - all
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  build:
+    name: Test & Build (${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-37.1 build-tools;36.0.0"
+          log-accepted-android-sdk-licenses: false
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        env:
+          VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }}
+        run: |
+          set -euo pipefail
+          case "$VARIANT" in
+            playDebug)
+              ./gradlew testPlayDebugUnitTest --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+            all)
+              ./gradlew testFossDebugUnitTest testPlayDebugUnitTest --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+            *)
+              ./gradlew testFossDebugUnitTest --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+          esac
+
+      - name: Assemble APK(s)
+        env:
+          VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }}
+        run: |
+          set -euo pipefail
+          case "$VARIANT" in
+            fossDebug)
+              ./gradlew assembleFossDebug --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+            playDebug)
+              ./gradlew assemblePlayDebug --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+            fossRelease)
+              ./gradlew assembleFossRelease --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+            all)
+              ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+              ;;
+          esac
+
+      - name: Publish failure details on error
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF' || true
+          import glob, json, os, urllib.request
+
+          log_text = ""
+          if os.path.exists("/tmp/gradle-build.log"):
+              with open("/tmp/gradle-build.log", "r", errors="replace") as f:
+                  log_text = f.read()
+
+          xml_reports = []
+          for p in sorted(glob.glob("**/build/test-results/**/*.xml", recursive=True)):
+              with open(p, "r", errors="replace") as f:
+                  content = f.read()
+              if 'failures="' in content or 'errors="' in content:
+                  if 'failures="0" errors="0"' not in content and 'failures="0"' not in content or "<failure" in content or "<error" in content:
+                      xml_reports.append(f"=== {p} ===\n{content[:4000]}")
+
+          combined = log_text[-45000:]
+          diag_lines = []
+          for idx, line in enumerate(log_text.splitlines()):
+              if any(tok in line for tok in ("FAILED", "e: ", "* What went wrong:", "> Could not ", "FAILURES", "FAILURE:")):
+                  start = max(0, idx - 1)
+                  end = min(len(log_text.splitlines()), idx + 6)
+                  diag_lines.append(f"[L{idx+1}] " + "\n".join(log_text.splitlines()[start:end]))
+          diag_block = "\n---\n".join(diag_lines)[:25000]
+          parts = []
+          if diag_block:
+              parts.append("--- Extracted Diagnostics ---\n" + diag_block)
+          if xml_reports:
+              parts.append("--- Failing Test XML ---\n" + "\n".join(xml_reports)[:15000])
+          parts.append("--- Build Log Tail ---\n" + log_text[-20000:])
+          combined = "\n\n".join(parts)
+
+          payload = json.dumps({
+              "name": "CI Failure Log",
+              "head_sha": os.environ["GITHUB_SHA"],
+              "status": "completed",
+              "conclusion": "failure",
+              "output": {
+                  "title": "Gradle failure log tail",
+                  "summary": "Captured Gradle failure output for diagnosis.",
+                  "text": combined[:60000] or "(no log captured)",
+              },
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/check-runs",
+              data=payload,
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Published CI Failure Log check-run:", resp.status)
+          PYEOF
+
+      - name: Summarize built APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## OmniCam APK Build Summary"
+            echo ""
+            echo "| APK Filename | Size (MB) | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            shopt -s globstar nullglob
+            apks=(app/build/outputs/apk/**/*.apk)
+            if [ ${#apks[@]} -eq 0 ]; then
+              echo "No APK files found under app/build/outputs/apk/" >&2
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              name=$(basename "$apk")
+              bytes=$(stat -c%s "$apk")
+              size_mb=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
+              sha256=$(sha256sum "$apk" | awk '{print $1}')
+              echo "| \`$name\` | $size_mb MB | \`$sha256\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact(s)
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnicam-apk-${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }}
+          path: app/build/outputs/apk/**/*.apk
+          retention-days: 30
+          if-no-files-found: error

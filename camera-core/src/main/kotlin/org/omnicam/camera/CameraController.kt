@@ -1,15 +1,21 @@
 package org.omnicam.camera
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import androidx.camera.camera2.interop.applyCamera2Interop
+import androidx.camera.camera2.interop.cameraId
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExposureState
@@ -18,7 +24,6 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.ProcessCameraProvider
 import androidx.camera.core.SessionConfig
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.SurfaceRequest
@@ -28,6 +33,7 @@ import androidx.camera.core.featuregroup.GroupableFeature
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionSessionConfig
 import androidx.camera.extensions.ExtensionsManager
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
@@ -44,6 +50,7 @@ import androidx.lifecycle.Observer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -394,13 +401,13 @@ class AndroidCameraController @Inject constructor(
         }
     }
 
-    private val exposureObserver = Observer<ExposureState> { state ->
+    private fun updateExposureState(state: ExposureState?) {
         if (state != null) {
             _exposureIndex.value = state.exposureCompensationIndex
             val range = state.exposureCompensationRange
             _exposureRange.value = range.lower..range.upper
-            // CameraX types the step as a floating-point EV value.
-            _exposureStep.value = (state.compensationStep as Number).toFloat()
+            // CameraX exposes exposureCompensationStep as a Rational EV step.
+            _exposureStep.value = state.exposureCompensationStep.toFloat()
         }
     }
 
@@ -534,7 +541,7 @@ class AndroidCameraController @Inject constructor(
 
             boundCamera = camera
             camera.cameraInfo.zoomState.observeForever(zoomObserver)
-            camera.cameraInfo.exposureState.observeForever(exposureObserver)
+            updateExposureState(camera.cameraInfo.exposureState)
             camera.cameraInfo.torchState.observeForever(torchObserver)
             _hasFlashUnit.value = camera.cameraInfo.hasFlashUnit()
             _activeExtension.value = VendorExtension.NONE
@@ -641,7 +648,7 @@ class AndroidCameraController @Inject constructor(
             ?: provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
         boundCamera = camera
         camera.cameraInfo.zoomState.observeForever(zoomObserver)
-        camera.cameraInfo.exposureState.observeForever(exposureObserver)
+        updateExposureState(camera.cameraInfo.exposureState)
         camera.cameraInfo.torchState.observeForever(torchObserver)
         _hasFlashUnit.value = camera.cameraInfo.hasFlashUnit()
         _activeExtension.value = boundExtension
@@ -747,7 +754,9 @@ class AndroidCameraController @Inject constructor(
     override fun setExposureCompensationIndex(index: Int) {
         val camera = boundCamera ?: return
         val range = _exposureRange.value
-        camera.cameraControl.setExposureCompensationIndex(index.coerceIn(range.first, range.last))
+        val clamped = index.coerceIn(range.first, range.last)
+        camera.cameraControl.setExposureCompensationIndex(clamped)
+        _exposureIndex.value = clamped
     }
 
     override fun setTorchEnabled(enabled: Boolean) {
@@ -776,7 +785,11 @@ class AndroidCameraController @Inject constructor(
                         state.focusDistanceDiopters
                 } else {
                     captureRequest[CaptureRequest.CONTROL_AF_MODE] =
-                        CaptureRequest.CONTROL_AF_MODE_ON
+                        if (videoCapture != null) {
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                        } else {
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                        }
                     clearCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE)
                 }
                 if (state.wbManual) {
@@ -789,7 +802,7 @@ class AndroidCameraController @Inject constructor(
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF
                 } else {
                     captureRequest[CaptureRequest.CONTROL_AWB_MODE] =
-                        CaptureRequest.CONTROL_AWB_MODE_ON
+                        CaptureRequest.CONTROL_AWB_MODE_AUTO
                     clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_GAINS)
                     clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE)
                 }
@@ -810,10 +823,18 @@ class AndroidCameraController @Inject constructor(
             throw CameraVideoException("A recording is already in progress.")
         }
         _videoError.value = null
-        val outputOptions = createVideoOutputOptions()
-        val pending = capture.output.prepareRecording(context, outputOptions)
-        if (audioEnabled) {
+        val pending = when (val outputOptions = createVideoOutputOptions()) {
+            is MediaStoreOutputOptions -> capture.output.prepareRecording(context, outputOptions)
+            is FileOutputOptions -> capture.output.prepareRecording(context, outputOptions)
+            else -> throw CameraVideoException("Unsupported video output options: $outputOptions")
+        }
+        if (audioEnabled &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
             pending.withAudioEnabled()
+        } else if (audioEnabled) {
+            Log.w(TAG, "RECORD_AUDIO permission missing; recording video without audio.")
         }
         activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
             onVideoEvent(event)
@@ -859,16 +880,22 @@ class AndroidCameraController @Inject constructor(
                     Log.w(TAG, "Recording finalize error: ${event.error}")
                 } else {
                     val uri = event.outputResults.outputUri
-                    val file = runCatching { event.outputResults.file }.getOrNull()
                     when {
-                        uri != null -> {
-                            _lastVideoUri.value = uri.toString()
-                            Log.d(TAG, "Video saved: $uri")
-                        }
-                        file != null -> scanVideoFile(file)
-                        else -> {
+                        uri == Uri.EMPTY -> {
                             _videoError.value = "Recording finished without an output."
                             Log.w(TAG, "Recording finalize carried no output.")
+                        }
+                        uri.scheme == "file" -> {
+                            val file = uri.path?.let(::File)
+                            if (file != null) {
+                                scanVideoFile(file)
+                            } else {
+                                _lastVideoUri.value = uri.toString()
+                            }
+                        }
+                        else -> {
+                            _lastVideoUri.value = uri.toString()
+                            Log.d(TAG, "Video saved: $uri")
                         }
                     }
                 }
@@ -1045,7 +1072,7 @@ class AndroidCameraController @Inject constructor(
         try {
             suspendCancellableCoroutine<Unit> { continuation ->
                 var remaining = if (dual) 2 else 1
-                val callback = object : ImageCapture.OnImageSavedCallback() {
+                val callback = object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(results: ImageCapture.OutputFileResults) {
                         remaining -= 1
                         if (remaining == 0 && continuation.isActive) {
@@ -1080,13 +1107,17 @@ class AndroidCameraController @Inject constructor(
                     )
                 }
             }
-            return ProCaptureResult(
-                jpegBytes = if (dual) readTempBytes(jpegFile, "JPEG") else null,
-                rawDngBytes = readTempBytes(rawFile, "RAW"),
-            )
+            return withContext(Dispatchers.IO) {
+                ProCaptureResult(
+                    jpegBytes = if (dual) readTempBytes(jpegFile, "JPEG") else null,
+                    rawDngBytes = readTempBytes(rawFile, "RAW"),
+                )
+            }
         } finally {
-            rawFile.delete()
-            jpegFile.delete()
+            withContext(NonCancellable + Dispatchers.IO) {
+                rawFile.delete()
+                jpegFile.delete()
+            }
         }
     }
 
@@ -1101,15 +1132,29 @@ class AndroidCameraController @Inject constructor(
         stopRecordingInternal()
         activeRecording?.let { runCatching { it.close() } }
         activeRecording = null
-        stopObservingControls()
-        cameraProvider?.unbindAll()
+        val cameraToUnbind = cameraProvider
+        val infoToUnobserve = boundCamera?.cameraInfo
         boundCamera = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            infoToUnobserve?.zoomState?.removeObserver(zoomObserver)
+            infoToUnobserve?.torchState?.removeObserver(torchObserver)
+            cameraToUnbind?.unbindAll()
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                infoToUnobserve?.zoomState?.removeObserver(zoomObserver)
+                infoToUnobserve?.torchState?.removeObserver(torchObserver)
+                cameraToUnbind?.unbindAll()
+            }
+        }
         videoCapture = null
         boundSession = null
         _surfaceRequests.value = null
         _activeFacing.value = null
         _isBound.value = false
         _hasFlashUnit.value = false
+        _exposureIndex.value = 0
+        _exposureRange.value = 0..0
+        _exposureStep.value = 0f
         _torchEnabled.value = false
         _activeExtension.value = VendorExtension.NONE
         _isRecording.value = false
@@ -1118,9 +1163,17 @@ class AndroidCameraController @Inject constructor(
 
     private fun stopObservingControls() {
         val info = boundCamera?.cameraInfo
-        info?.zoomState?.removeObserver(zoomObserver)
-        info?.exposureState?.removeObserver(exposureObserver)
-        info?.torchState?.removeObserver(torchObserver)
+        if (info != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                info.zoomState.removeObserver(zoomObserver)
+                info.torchState.removeObserver(torchObserver)
+            } else {
+                Handler(Looper.getMainLooper()).post {
+                    info.zoomState.removeObserver(zoomObserver)
+                    info.torchState.removeObserver(torchObserver)
+                }
+            }
+        }
         boundCamera = null
     }
 

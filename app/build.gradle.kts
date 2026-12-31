@@ -2,7 +2,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt)
@@ -10,14 +9,18 @@ plugins {
 
 android {
     namespace = "org.omnicam.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "org.omnicam"
         minSdk = 24
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0-M1"
+        versionName = "1.0.0"
     }
 
     flavorDimensions += "distribution"
@@ -29,6 +32,24 @@ android {
         create("play") {
             dimension = "distribution"
             buildConfigField("boolean", "ALLOW_GMS", "true")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("OMNICAM_KEYSTORE_PATH") ?: System.getenv("KEYSTORE_FILE")
+            if (!ksPath.isNullOrBlank()) {
+                val ksFile = file(ksPath)
+                if (ksFile.exists()) {
+                    storeFile = ksFile
+                    storePassword = System.getenv("OMNICAM_KEYSTORE_PASSWORD")
+                        ?: System.getenv("KEYSTORE_PASSWORD")
+                    keyAlias = System.getenv("OMNICAM_KEY_ALIAS")
+                        ?: System.getenv("KEY_ALIAS")
+                    keyPassword = System.getenv("OMNICAM_KEY_PASSWORD")
+                        ?: System.getenv("KEY_PASSWORD")
+                }
+            }
         }
     }
 
@@ -50,11 +71,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlin {
-        compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_17)
-        }
-    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -63,6 +79,12 @@ android {
     dependenciesInfo {
         includeInApk = false
         includeInBundle = false
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

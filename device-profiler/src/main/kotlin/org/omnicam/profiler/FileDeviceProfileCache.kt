@@ -25,7 +25,7 @@ class FileDeviceProfileCache internal constructor(
 ) : DeviceProfileCache {
 
     @Inject
-    constructor(@ApplicationContext context: Context) : this(File(context.filesDir))
+    constructor(@ApplicationContext context: Context) : this(context.filesDir)
 
     private val json = Json {
         prettyPrint = true

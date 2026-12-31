@@ -726,7 +726,7 @@ class CameraViewModel @Inject constructor(
                 _uiState.update { it.copy(manualExposure = false) }
                 applyProControls()
             }
-            ProParam.EV -> setExposureCompensationIndex(0)
+            ProParam.EV -> setExposureIndex(0)
             ProParam.FOCUS -> {
                 _uiState.update { it.copy(manualFocus = false) }
                 applyProControls()

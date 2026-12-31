@@ -1,7 +1,7 @@
 package org.omnicam.camera
 
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.LensFacing
+import androidx.camera.core.ExperimentalLensFacing
 import org.omnicam.profiler.model.LensFacing as ProfileLensFacing
 
 /**
@@ -16,22 +16,24 @@ enum class CameraLensFacing {
 }
 
 /** Converts this domain value into a CameraX [CameraSelector] for use-case binding. */
+@OptIn(ExperimentalLensFacing::class)
 fun CameraLensFacing.toCameraSelector(): CameraSelector = when (this) {
     CameraLensFacing.BACK -> CameraSelector.DEFAULT_BACK_CAMERA
     CameraLensFacing.FRONT -> CameraSelector.DEFAULT_FRONT_CAMERA
     CameraLensFacing.EXTERNAL ->
-        CameraSelector.Builder().requireLensFacing(LensFacing.EXTERNAL).build()
+        CameraSelector.Builder().requireLensFacing(CameraSelector.LENS_FACING_EXTERNAL).build()
 }
 
 /**
- * Maps a CameraX [LensFacing] constant to the domain enum. Unknown values fall back
- * to [CameraLensFacing.BACK] (the conservative default); the M2 profiler logs the
+ * Maps a CameraX `CameraSelector.LENS_FACING_*` constant to the domain enum. Unknown values
+ * fall back to [CameraLensFacing.BACK] (the conservative default); the M2 profiler logs the
  * raw constant when this happens so unsupported hardware stays diagnosable.
  */
+@OptIn(ExperimentalLensFacing::class)
 fun lensFacingFromCameraX(value: Int): CameraLensFacing = when (value) {
-    LensFacing.BACK -> CameraLensFacing.BACK
-    LensFacing.FRONT -> CameraLensFacing.FRONT
-    LensFacing.EXTERNAL -> CameraLensFacing.EXTERNAL
+    CameraSelector.LENS_FACING_BACK -> CameraLensFacing.BACK
+    CameraSelector.LENS_FACING_FRONT -> CameraLensFacing.FRONT
+    CameraSelector.LENS_FACING_EXTERNAL -> CameraLensFacing.EXTERNAL
     else -> CameraLensFacing.BACK
 }
 
