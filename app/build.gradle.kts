@@ -40,6 +40,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            signingConfig = signingConfigs.getByName("release")
+                .takeIf { it.storeFile != null }
+            // F-Droid builds unsigned (env keystore absent) and signs itself.
         }
     }
 

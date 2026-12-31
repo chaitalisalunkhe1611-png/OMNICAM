@@ -801,7 +801,7 @@ blacklist made real (DESIGN.md §7.3/§7.4). Acceptance: simulated headroom
 ### Known limits of M11
 
 - Thermal step-down applies at the next bind/capture plan computation; it
-  does not rebind a live preview mid-t=T (avoids jarring rebinding).
+  does not rebind a live preview mid-session (avoids jarring rebinding).
 - After a watchdog session reset in PRO, manual interop keys are not
   re-applied until the user touches a slider (controller-internal rebind
   doesn't notify the VM).
@@ -817,8 +817,95 @@ blacklist made real (DESIGN.md §7.3/§7.4). Acceptance: simulated headroom
   Android Studio sync is the real build verification (esp. ADPF guarded
   calls, Hilt companion `@Provides`, SAM listener conversion).
 
+## M12 — Hardening, F-Droid Audit & Release ✅ (final milestone)
+
+Zero-GMS/INTERNET audit of the `foss` flavor, Tier 0–3 fixture smoke
+matrix, release hardening, `README.md`, and F-Droid submission metadata.
+Everything statically verifiable in this sandbox is done; the remaining
+steps (APK build, `fdroidserver lint`, Firebase Test Lab runs) need a
+real SDK/Google account — exact runbook below.
+
+### Audit results (all pass)
+
+- **Dependencies**: every artifact in `libs.versions.toml` is AndroidX,
+  JetBrains, Cash Turbine (test-only), JUnit (test-only), or Dagger/Hilt
+  (Apache-2.0 — `com.google.dagger` is **not** Play Services). Zero
+  `com.google.android.gms`, Firebase, Crashlytics, analytics, or ads
+  artifacts in either flavor. `dependenciesInfo` already excluded from
+  APK/bundle for reproducibility (M1 guardrail).
+- **Permissions**: main manifest declares only `CAMERA` + `RECORD_AUDIO`
+  (both runtime, optional hardware features `required=false`). No
+  `INTERNET` anywhere; the `foss` overlay additionally carries
+  `tools:node="remove"` for INTERNET so even a transitive-declared
+  permission would be stripped. No other module manifest declares
+  permissions.
+- **Network APIs**: no `HttpURLConnection`/OkHttp/Retrofit/`Socket`/`URL`
+  usage in any module — the app is fully offline in both flavors (the
+  `play` flavor's `ALLOW_GMS=true` currently binds nothing proprietary;
+  `FlavorInfo` flags are display-only).
+- **Manifest hardening**: `allowBackup="false"` (M1) +
+  `usesCleartextTraffic="false"` (M12).
+- **Release config**: minify + shrink-resources on; ProGuard now pins the
+  model graph (`org.omnicam.profiler.model.**`, `settings.model.**`,
+  `ManualControlState`, `ProCaptureResult`) beyond the consumer rules;
+  `versionName` bumped `1.0-M1` → `1.0.0`; release signing via
+  `OMNICAM_KEYSTORE_*` env vars (absent ⇒ unsigned — what F-Droid wants,
+  it signs with its own key).
+
+### Tier 0–3 smoke tests
+
+- **`:settings-engine` `TierSmokeTest` (+6 → 43 total)**: the three
+  DESIGN.md §8 fixtures × all modes × {nominal, hot 1.05, memory
+  over-budget} — per-tier nominal formats (Moto tier0 1080p30/H264,
+  Galaxy tier1 4K30/HEVC, Pixel tier3 4K60/HLG 90 Mb/s + Ultra HDR +
+  RAW in PRO), stress always degrades to the tier-0 plan (except
+  intentional PRO manual RAW), and matrix invariants (LEGACY never RAW,
+  valid video fields). This is the JVM-runnable half of the Test Lab
+  smoke suite; see runbook for the on-device half.
+
+### Ship artifacts added
+
+- `README.md` — overview, flavor/privacy table, build + signing env docs.
+- `metadata/org.omnicam.yml` — F-Droid submission metadata (Apache-2.0,
+  Graphics, `fossRelease` build recipe at version 1.0.0, tag-based
+  updates); YAML validated locally.
+- Git tag `1.0.0` on this commit (matches the metadata `commit:`).
+
+### Runbook (your machine / Google account)
+
+```bash
+# 1. Build + test everything
+./gradlew assembleFossDebug assembleFossRelease testFossDebugUnitTest
+
+# 2. F-Droid lint (needs a built APK + fdroidserver)
+pipx install fdroidserver   # or your distro package
+fdroidserver lint metadata/org.omnicam.yml
+fdroidserver update         # generates the repo index locally for a dry run
+
+# 3. Firebase Test Lab smoke runs (Tier 0–3 physical devices)
+#    The JVM TierSmokeTest above covers plan logic; for device smoke,
+#    install the foss debug APK and run the in-app Diagnostics flow:
+gcloud firebase test android run --type instrumentation \
+  --app app/build/outputs/apk/foss/debug/app-foss-debug.apk \
+  --device model=...  # one per tier: low-end (T0), mid (T1), flagship (T3)
+```
+
+### Known limits of M12
+
+- No APK was built in this sandbox (no JDK/Android SDK) — first local
+  `assembleFossRelease` is the real compile/R8 check, and
+  `fdroidserver lint` runs properly only against a built APK.
+- Firebase Test Lab requires a Google Cloud project; nothing was (or
+  could be) executed from here. The fixture smoke matrix is the
+  executable proxy committed in-tree.
+- `play` flavor currently ships identical code/deps to `foss` (GMS LLB
+  tie-in was future work); if Play distribution is pursued, its signing
+  and Play Console steps are maintainer-side.
+- F-Droid submission itself (account, review queue) is external to the
+  repo; `metadata/org.omnicam.yml` is ready to drop into fdroiddata.
+
 ### Next
 
-M12 — Hardening, F-Droid Audit & Release: Firebase Test Lab smoke tests
-on Tier 0–3 fixtures, verify zero GMS/INTERNET in the `foss` flavor,
-release APK.
+🎉 **Project complete (M1–M12).** Maintainer's remaining steps are the
+runbook above: build, `fdroidserver lint`, submit `metadata/org.omnicam.yml`
+to fdroiddata, and (optionally) Firebase Test Lab device runs per tier.
