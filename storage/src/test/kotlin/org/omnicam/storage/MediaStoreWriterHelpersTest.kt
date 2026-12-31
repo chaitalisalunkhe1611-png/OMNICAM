@@ -36,7 +36,7 @@ class MediaStoreWriterHelpersTest {
         // Millisecond-resolution timestamp prevents collisions for rapid
         // single captures that land in the same second.
         val name = displayNameFor(1_700_000_000_123L)
-        assertTrue(name.contains("_000_123")) // yyyyMMdd_HHmmss_SSS
+        assertTrue(name.endsWith("_123.jpg"))
     }
 
     @Test
