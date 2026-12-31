@@ -19,6 +19,10 @@ on:
           - fossRelease
           - all
 
+permissions:
+  contents: read
+  checks: write
+
 jobs:
   build:
     name: Test & Build (${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }})
@@ -26,10 +30,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -41,7 +45,7 @@ jobs:
           log-accepted-android-sdk-licenses: false
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -53,13 +57,13 @@ jobs:
           set -euo pipefail
           case "$VARIANT" in
             playDebug)
-              ./gradlew testPlayDebugUnitTest --stacktrace
+              ./gradlew testPlayDebugUnitTest --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
             all)
-              ./gradlew testFossDebugUnitTest testPlayDebugUnitTest --stacktrace
+              ./gradlew testFossDebugUnitTest testPlayDebugUnitTest --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
             *)
-              ./gradlew testFossDebugUnitTest --stacktrace
+              ./gradlew testFossDebugUnitTest --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
           esac
 
@@ -70,18 +74,69 @@ jobs:
           set -euo pipefail
           case "$VARIANT" in
             fossDebug)
-              ./gradlew assembleFossDebug --stacktrace
+              ./gradlew assembleFossDebug --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
             playDebug)
-              ./gradlew assemblePlayDebug --stacktrace
+              ./gradlew assemblePlayDebug --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
             fossRelease)
-              ./gradlew assembleFossRelease --stacktrace
+              ./gradlew assembleFossRelease --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
             all)
-              ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace
+              ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
               ;;
           esac
+
+      - name: Publish failure details on error
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF' || true
+          import glob, json, os, urllib.request
+
+          log_text = ""
+          if os.path.exists("/tmp/gradle-build.log"):
+              with open("/tmp/gradle-build.log", "r", errors="replace") as f:
+                  log_text = f.read()
+
+          xml_reports = []
+          for p in sorted(glob.glob("**/build/test-results/**/*.xml", recursive=True)):
+              with open(p, "r", errors="replace") as f:
+                  content = f.read()
+              if 'failures="' in content or 'errors="' in content:
+                  if 'failures="0" errors="0"' not in content and 'failures="0"' not in content or "<failure" in content or "<error" in content:
+                      xml_reports.append(f"=== {p} ===\n{content[:4000]}")
+
+          combined = log_text[-45000:]
+          if xml_reports:
+              combined += "\n\n--- Failing Test XML ---\n" + "\n".join(xml_reports)[:15000]
+
+          payload = json.dumps({
+              "name": "CI Failure Log",
+              "head_sha": os.environ["GITHUB_SHA"],
+              "status": "completed",
+              "conclusion": "failure",
+              "output": {
+                  "title": "Gradle failure log tail",
+                  "summary": "Captured Gradle failure output for diagnosis.",
+                  "text": combined[-60000:] or "(no log captured)",
+              },
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/check-runs",
+              data=payload,
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Published CI Failure Log check-run:", resp.status)
+          PYEOF
 
       - name: Summarize built APKs
         shell: bash
