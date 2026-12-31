@@ -25,7 +25,10 @@ import org.omnicam.profiler.DeviceProfilerRepository
 import org.omnicam.profiler.model.CameraSensorProfile
 import org.omnicam.profiler.model.DeviceProfile
 import org.omnicam.profiler.model.HardwareLevel
+import org.omnicam.settings.MemorySampler
 import org.omnicam.settings.SettingsEngine
+import org.omnicam.settings.ThermalGovernor
+import org.omnicam.settings.memoryStateFor
 import org.omnicam.settings.model.CaptureMode
 import org.omnicam.settings.model.CapturePlan
 import org.omnicam.settings.model.ExtensionMode
@@ -288,6 +291,8 @@ class CameraViewModel @Inject constructor(
     private val cameraController: CameraController,
     private val mediaStoreWriter: MediaStoreWriter,
     private val profilerRepository: DeviceProfilerRepository,
+    private val thermalGovernor: ThermalGovernor,
+    private val memorySampler: MemorySampler,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(CameraUiState())
@@ -319,8 +324,25 @@ class CameraViewModel @Inject constructor(
 
     private var latestProfile: DeviceProfile? = null
     private var seenVideoUri: String? = null
+    private var latestThermal: ThermalState = ThermalState()
+    private var thermalStepDownActive = false
 
     init {
+        thermalGovernor.start()
+        viewModelScope.launch {
+            thermalGovernor.thermalState.collect { thermal ->
+                latestThermal = thermal
+                val stepDown = thermal.headroom > HEADROOM_TOAST_THRESHOLD
+                val crossedUp = stepDown && !thermalStepDownActive
+                thermalStepDownActive = stepDown
+                _uiState.update { state ->
+                    state.copy(
+                        activePlan = computeActivePlan(currentCaptureMode()) ?: state.activePlan,
+                        noticeMessage = if (crossedUp) THERMAL_STEP_DOWN_TOAST else state.noticeMessage,
+                    )
+                }
+            }
+        }
         viewModelScope.launch {
             profilerRepository.profileFlow.collect { profile ->
                 latestProfile = profile
@@ -906,7 +928,11 @@ class CameraViewModel @Inject constructor(
                         isCapturing = false,
                         burstStatus = null,
                         lastSavedPhoto = lastSaved,
-                        errorMessage = "Capture failed. Try again.",
+                        errorMessage = if (e.isWatchdogTimeout) {
+                            "Camera timed out and the session was reset. Please try again."
+                        } else {
+                            "Capture failed. Try again."
+                        },
                     )
                 }
             } catch (t: Throwable) {
@@ -932,6 +958,7 @@ class CameraViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        thermalGovernor.stop()
         cameraController.release()
         super.onCleared()
     }
@@ -947,9 +974,19 @@ class CameraViewModel @Inject constructor(
             profile = profile,
             camera = camera,
             scene = NEUTRAL_SCENE,
-            thermal = ThermalState(),
-            memory = MemoryState(),
+            thermal = latestThermal,
+            memory = currentMemoryState(),
             mode = mode,
+        )
+
+    /**
+     * Live memory state for the engine: sampler snapshot plus the profile's
+     * MemoryLimiter-kill flag (DESIGN.md section 3 item 5 / M11 governor).
+     */
+    private fun currentMemoryState(): MemoryState =
+        memoryStateFor(
+            sample = memorySampler.sample(),
+            hadMemoryLimiterKill = latestProfile?.system?.hadMemoryLimiterKill == true,
         )
 
     /** Plan for the currently active camera (by lens ID, then facing). */
@@ -1035,6 +1072,9 @@ class CameraViewModel @Inject constructor(
         _uiState.value.screenMode == CameraScreenMode.PRO && _uiState.value.proRawEnabled
 
     private companion object {
+        /** Mirrors the engine's HEADROOM_HIGH: above this the tier steps down. */
+        const val HEADROOM_TOAST_THRESHOLD = 0.95f
+        const val THERMAL_STEP_DOWN_TOAST = "Thermal limit: stepping down settings"
         const val MIME_DNG = "image/dng"
         const val EXT_DNG = "dng"
         const val MIN_WB_KELVIN = 2500

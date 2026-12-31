@@ -5,11 +5,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -43,6 +46,11 @@ import org.omnicam.profiler.model.SystemInfo
 import org.omnicam.settings.model.CaptureEngine
 import org.omnicam.settings.model.CapturePlan
 import org.omnicam.settings.model.ExtensionMode
+import org.omnicam.settings.MemorySample
+import org.omnicam.settings.MemorySampler
+import org.omnicam.settings.ThermalGovernor
+import org.omnicam.settings.ThermalSample
+import org.omnicam.settings.ThermalSampler
 import org.omnicam.settings.model.OutputFormat
 import org.omnicam.storage.InsufficientStorageException
 import org.omnicam.storage.JpegToSave
@@ -400,12 +408,39 @@ class CameraViewModelTest {
         ),
     )
 
+    private class FakeThermalSampler(
+        var sample: ThermalSample = ThermalSample(headroom = 0f, status = 0),
+    ) : ThermalSampler {
+        override fun sample(): ThermalSample = this.sample
+    }
+
+    private class FakeMemorySampler(
+        var sample: MemorySample = MemorySample(availableMemoryMb = 8000, totalMemoryMb = 12000),
+    ) : MemorySampler {
+        override fun sample(): MemorySample = this.sample
+    }
+
+    private lateinit var fakeThermalSampler: FakeThermalSampler
+    private lateinit var fakeMemorySampler: FakeMemorySampler
+    private lateinit var thermalGovernor: ThermalGovernor
+
     private fun viewModel(
         controller: FakeCameraController = FakeCameraController(),
         writer: FakeMediaStoreWriter = FakeMediaStoreWriter(),
         repository: FakeRepository = FakeRepository(),
-    ): Triple<CameraViewModel, FakeCameraController, FakeMediaStoreWriter> =
-        Triple(CameraViewModel(controller, writer, repository), controller, writer)
+    ): Triple<CameraViewModel, FakeCameraController, FakeMediaStoreWriter> {
+        fakeThermalSampler = FakeThermalSampler()
+        fakeMemorySampler = FakeMemorySampler()
+        thermalGovernor = ThermalGovernor(
+            sampler = fakeThermalSampler,
+            scope = CoroutineScope(testDispatcher),
+        )
+        val vm = CameraViewModel(controller, writer, repository, thermalGovernor, fakeMemorySampler)
+        // Stop the 10 s poll loop right away: advanceUntilIdle() would never
+        // terminate against a self-rescheduling loop. Thermal tests restart it.
+        thermalGovernor.stop()
+        return Triple(vm, controller, writer)
+    }
 
     @Test
     fun bindCamera_bindsBackCameraByDefault() = runTest(testDispatcher.scheduler) {
@@ -1090,4 +1125,84 @@ class CameraViewModelTest {
             assertFalse(applied.exposureManual)
             assertFalse(applied.focusManual)
         }
+
+    // ---- M11 thermal/memory governor + watchdog ----
+
+    @Test
+    fun thermalCrossing_showsStepDownToast() = runTest(testDispatcher.scheduler) {
+        val (viewModel, _, _) = viewModel(repository = FakeRepository(pixelProfile()))
+        advanceUntilIdle()
+        assertNull(viewModel.uiState.value.noticeMessage)
+
+        fakeThermalSampler.sample = ThermalSample(headroom = 0.97f, status = 3)
+        thermalGovernor.start()
+        advanceTimeBy(10)
+        runCurrent()
+
+        assertEquals(
+            "Thermal limit: stepping down settings",
+            viewModel.uiState.value.noticeMessage,
+        )
+        thermalGovernor.stop()
+    }
+
+    @Test
+    fun thermalHot_videoPlanStepsDownToTier0() = runTest(testDispatcher.scheduler) {
+        val (viewModel, controller, _) = viewModel(repository = FakeRepository(pixelVideoProfile()))
+        advanceUntilIdle()
+
+        fakeThermalSampler.sample = ThermalSample(headroom = 1.05f, status = 4)
+        thermalGovernor.start()
+        advanceTimeBy(10)
+        runCurrent()
+
+        viewModel.selectMode(CameraScreenMode.VIDEO, FakeLifecycleOwner(), targetRotation = 0)
+        runCurrent()
+
+        val plan = controller.lastVideoPlan
+        assertNotNull(plan)
+        assertEquals(VideoQualitySetting.FHD, plan!!.quality)
+        assertEquals(30, plan.frameRate)
+        thermalGovernor.stop()
+    }
+
+    @Test
+    fun memoryLimiterKillProfile_stepsDownPhotoPlan() = runTest(testDispatcher.scheduler) {
+        val profile = pixelProfile().copy(
+            system = pixelProfile().system.copy(hadMemoryLimiterKill = true),
+        )
+        val (viewModel, _, _) = viewModel(repository = FakeRepository(profile))
+        advanceUntilIdle()
+
+        // Tier 3 + Ultra HDR normally selects JPEG_ULTRA_HDR; a past
+        // MemoryLimiter kill forces tier 0 -> plain JPEG.
+        assertEquals(OutputFormat.JPEG, viewModel.uiState.value.activePlan?.outputFormat)
+    }
+
+    @Test
+    fun lowAvailableMemory_stepsDownPhotoPlan() = runTest(testDispatcher.scheduler) {
+        val (viewModel, _, _) = viewModel(repository = FakeRepository(pixelProfile()))
+        fakeMemorySampler.sample = MemorySample(availableMemoryMb = 200, totalMemoryMb = 12000)
+        advanceUntilIdle()
+
+        assertEquals(OutputFormat.JPEG, viewModel.uiState.value.activePlan?.outputFormat)
+    }
+
+    @Test
+    fun watchdogTimeoutCapture_showsSessionResetMessage() = runTest(testDispatcher.scheduler) {
+        val controller = FakeCameraController().apply {
+            captureFailure = CameraCaptureException("timed out", isWatchdogTimeout = true)
+        }
+        val (viewModel, _, _) = viewModel(controller = controller)
+        advanceUntilIdle()
+
+        viewModel.takePhoto()
+        advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.isCapturing)
+        assertEquals(
+            "Camera timed out and the session was reset. Please try again.",
+            viewModel.uiState.value.errorMessage,
+        )
+    }
 }

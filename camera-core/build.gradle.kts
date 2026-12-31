@@ -28,6 +28,7 @@ dependencies {
     implementation(project(":device-profiler"))
     implementation(project(":processing-pipeline"))
     implementation(project(":ml"))
+    implementation(project(":settings-engine"))
 
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)

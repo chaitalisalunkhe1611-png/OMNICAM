@@ -737,8 +737,88 @@ Camera2Interop V2 API — **not** the deprecated V1 (`Camera2CameraControl`,
   Android Studio sync is the real build verification (esp. the V2 interop
   DSL and `getImageCaptureCapabilities` signatures).
 
+## M11 — Thermal/Memory Governor & Error Recovery ✅
+
+ADPF 10 s headroom polling feeding real `ThermalState`/`MemoryState` into
+the settings engine, Android 17 MemoryLimiter signal wired into the
+governor, 10 s capture watchdog with session reset, and the crash-sentinel
+blacklist made real (DESIGN.md §7.3/§7.4). Acceptance: simulated headroom
+> 0.95 toasts + steps settings down — covered by unit tests.
+
+- **`:settings-engine` `ThermalGovernor`** (per design tree): polls an
+  injected `ThermalSampler` every 10 s into `StateFlow<ThermalState>`.
+  Pure mapping: ADPF headroom wins; null/NaN (or API < 31) falls back to
+  status-derived headroom (SEVERE→0.96, CRITICAL+→1.05, MODERATE→0.7,
+  LIGHT→0.3). `memoryStateFor()` maps a `MemorySample` + profile
+  `hadMemoryLimiterKill` → `MemoryState` (over-budget on limiter kill or
+  <15% RAM available).
+- **`:camera-core` samplers**: `AndroidThermalSampler` (`PowerManager`:
+  `getThermalHeadroom(10)` on API 31+, `ThermalStatusListener` +
+  `getCurrentThermalStatus()` on API 29+, NaN-guarded) and
+  `AndroidMemorySampler` (`ActivityManager.getMemoryInfo`). Hilt provides
+  both + the governor singleton (`CameraCoreModule` companion `@Provides`).
+  Module graph: `:camera-core` now also depends on `:settings-engine`.
+- **`:camera-core` `CaptureWatchdog`**: 10 s `withTimeout` around still
+  captures (JPEG + PRO pair). Timeout converts to
+  `CameraCaptureException(isWatchdogTimeout = true)`; the controller then
+  **resets the session** (rebind with stored bind params) before rethrowing.
+- **Crash sentinel, made real**: moved `:app` → `:camera-core`
+  (`org.omnicam.camera.CrashSentinel`) with fingerprint-scoped blacklist
+  (`blacklisted_<probe>_<fingerprint>`, same prefs file as M1). `OmniCamApp`
+  now calls `resolvePendingProbe()` on launch — a still-pending probe
+  means the last process died inside it, so the feature is blacklisted for
+  this fingerprint. Guarded risky paths: OEM extension session binds
+  (`extension_<MODE>`) and RAW capture (`raw_capture`, checked at format
+  selection and around the file capture). Ordinary exceptions clear the
+  probe and fall back as before.
+- **`:ui` `CameraViewModel`**: injects governor + memory sampler; plans now
+  compute with live thermal/memory instead of zero defaults. Crossing
+  headroom > 0.95 upward shows the "Thermal limit: stepping down settings"
+  notice (edge-triggered) and refreshes the active plan; watchdog timeouts
+  surface "Camera timed out and the session was reset…" Governor stops in
+  `onCleared()`.
+- **Tests (+18)**: `:settings-engine` +5 (status mapping, headroom
+  fallback, 10 s poll/stop lifecycle, memory mapping), `:camera-core` +6
+  (watchdog pass/timeout/custom-timeout/propagation, sentinel key format),
+  `:ui` +5 = 67 (thermal toast crossing, hot→Tier-0 video plan,
+  MemoryLimiter-kill photo step-down, low-memory step-down, watchdog
+  message). Suites: device-profiler 78, storage 9 unchanged.
+
+### Verify on device (Android Studio)
+
+1. Sync + build `fossDebug`. On a warm device (or after 4K recording),
+   watch logcat `OmniCamCamera` + the status line: headroom > 0.95 shows
+   "Thermal limit: stepping down settings", and the next VIDEO bind drops
+   a quality tier (check `quality=` in the bind log).
+2. Kill-switch test for the watchdog: hard to trigger on a healthy HAL —
+   trust the unit tests; a hung capture would toast the reset message
+   after 10 s and the preview should come back (session reset rebind).
+3. Sentinel: force-stop scenarios are hard to stage without a crashing
+   HAL path; verify via `adb shell run-as` prefs inspection only if a
+   crash happens to occur on device.
+4. `./gradlew testFossDebugUnitTest`.
+
+### Known limits of M11
+
+- Thermal step-down applies at the next bind/capture plan computation; it
+  does not rebind a live preview mid-t=T (avoids jarring rebinding).
+- After a watchdog session reset in PRO, manual interop keys are not
+  re-applied until the user touches a slider (controller-internal rebind
+  doesn't notify the VM).
+- Sentinel guards cover extension binds + RAW capture in `:camera-core`;
+  the profiler's extension probe (device-profiler) can't see the sentinel
+  (module cycle) and stays exception-fallback only.
+- Governor keeps polling while the camera screen's ViewModel lives
+  (backgrounded activity included); lifecycle-aware pausing is future work.
+- MemoryLimiter exit detection (M2-era, `description` contains
+  "MemoryLimiter") is unchanged; Android 17 QPR2 `MemoryBudgetManager`
+  listener remains future work per DESIGN.md §2.
+- No compile check possible in this sandbox (no JDK/Android SDK) — first
+  Android Studio sync is the real build verification (esp. ADPF guarded
+  calls, Hilt companion `@Provides`, SAM listener conversion).
+
 ### Next
 
-M11 — Thermal/Memory Governor & Error Recovery: ADPF
-`getThermalHeadroom()` (10 s poll), Android 17 `MemoryLimiter` check,
-10 s capture watchdog.
+M12 — Hardening, F-Droid Audit & Release: Firebase Test Lab smoke tests
+on Tier 0–3 fixtures, verify zero GMS/INTERNET in the `foss` flavor,
+release APK.

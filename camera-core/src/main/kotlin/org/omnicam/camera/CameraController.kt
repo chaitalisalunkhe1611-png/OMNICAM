@@ -60,8 +60,12 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** Thrown when a still capture fails (CameraX reports the cause). */
-class CameraCaptureException(message: String, cause: Throwable? = null) :
-    Exception(message, cause)
+class CameraCaptureException(
+    message: String,
+    cause: Throwable? = null,
+    /** True when the 10 s capture watchdog fired (HAL hang) and the session was reset. */
+    val isWatchdogTimeout: Boolean = false,
+) : Exception(message, cause)
 
 /** Thrown when recording cannot start (not bound, already recording, ...). */
 class CameraVideoException(message: String, cause: Throwable? = null) :
@@ -364,6 +368,24 @@ class AndroidCameraController @Inject constructor(
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
 
+    private val watchdog = CaptureWatchdog()
+
+    private val sentinel: CrashSentinel by lazy { CrashSentinel.from(context) }
+
+    /** Parameters of the latest photo bind, reused for watchdog session resets. */
+    private var boundSession: BoundSession? = null
+
+    private data class BoundSession(
+        val lifecycleOwner: LifecycleOwner,
+        val selector: CameraSelector,
+        val facing: CameraLensFacing,
+        val targetRotation: Int,
+        val extension: VendorExtension,
+        val ultraHdr: Boolean,
+        val rawCapture: Boolean,
+        val extensionsManager: ExtensionsManager?,
+    )
+
     private val zoomObserver = Observer<ZoomState> { state ->
         if (state != null) {
             _zoomRatio.value = state.zoomRatio
@@ -481,6 +503,7 @@ class AndroidCameraController @Inject constructor(
                 .build()
             val capture = VideoCapture.withOutput(recorder)
             videoCapture = capture
+            boundSession = null
             preview.targetRotation = targetRotation
             capture.targetRotation = targetRotation
 
@@ -556,6 +579,10 @@ class AndroidCameraController @Inject constructor(
         rawCapture: Boolean,
         extensionsManager: ExtensionsManager?,
     ) {
+        boundSession = BoundSession(
+            lifecycleOwner, selector, facing, targetRotation,
+            extension, ultraHdr, rawCapture, extensionsManager,
+        )
         stopObservingControls()
         provider.unbindAll()
         // Photo binds never keep a stale video use case around.
@@ -570,26 +597,41 @@ class AndroidCameraController @Inject constructor(
         var boundExtension = VendorExtension.NONE
         val extensionCamera = if (extension != VendorExtension.NONE && extensionsManager != null) {
             val modeConstant = extensionConstant(extension)
+            val probeId = PROBE_EXTENSION_PREFIX + extension.name
             val available = runCatching {
                 extensionsManager.isExtensionAvailable(selector, modeConstant)
             }.getOrDefault(false)
-            if (available) {
-                runCatching {
-                    val config = ExtensionSessionConfig(
-                        modeConstant,
-                        extensionsManager,
-                        preview,
-                        imageCapture,
-                    )
-                    provider.bindToLifecycle(lifecycleOwner, selector, config)
-                }.onSuccess { boundExtension = extension }
-                    .onFailure {
-                        Log.w(TAG, "Extension $extension session failed; plain bind.", it)
+            when {
+                !available -> {
+                    Log.d(TAG, "Extension $extension not available for selector; plain bind.")
+                    null
+                }
+                sentinel.isBlacklisted(probeId) -> {
+                    // Crashed inside this extension session before (DESIGN.md
+                    // section 7.3): never attempt it again on this fingerprint.
+                    Log.w(TAG, "Extension $extension blacklisted by crash sentinel; plain bind.")
+                    null
+                }
+                else -> {
+                    sentinel.beginProbe(probeId)
+                    try {
+                        runCatching {
+                            val config = ExtensionSessionConfig(
+                                modeConstant,
+                                extensionsManager,
+                                preview,
+                                imageCapture,
+                            )
+                            provider.bindToLifecycle(lifecycleOwner, selector, config)
+                        }.onSuccess { boundExtension = extension }
+                            .onFailure {
+                                Log.w(TAG, "Extension $extension session failed; plain bind.", it)
+                            }
+                            .getOrNull()
+                    } finally {
+                        sentinel.clear()
                     }
-                    .getOrNull()
-            } else {
-                Log.d(TAG, "Extension $extension not available for selector; plain bind.")
-                null
+                }
             }
         } else {
             null
@@ -619,6 +661,10 @@ class AndroidCameraController @Inject constructor(
         ultraHdr: Boolean,
         rawCapture: Boolean,
     ): Int {
+        if (rawCapture && sentinel.isBlacklisted(PROBE_RAW_CAPTURE)) {
+            Log.w(TAG, "RAW blacklisted by crash sentinel; JPEG instead.")
+            return ImageCapture.OUTPUT_FORMAT_JPEG
+        }
         if (rawCapture) {
             if (isFormatSupported(provider, selector, ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
                 return ImageCapture.OUTPUT_FORMAT_RAW_JPEG
@@ -872,7 +918,12 @@ class AndroidCameraController @Inject constructor(
         if (!_isBound.value) {
             throw CameraCaptureException("Camera is not bound; cannot capture.")
         }
-        return withContext(Dispatchers.Main) {
+        return runCaptureWithWatchdog { captureJpegBytesOnMain() }
+    }
+
+    /** Raw in-memory JPEG capture on the main thread (watchdog lives in [captureJpegBytes]). */
+    private suspend fun captureJpegBytesOnMain(): ByteArray =
+        withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { continuation ->
                 val callback = object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
@@ -902,25 +953,84 @@ class AndroidCameraController @Inject constructor(
                 )
             }
         }
-    }
 
     override suspend fun captureProPair(): ProCaptureResult {
         if (!_isBound.value) {
             throw CameraCaptureException("Camera is not bound; cannot capture.")
         }
-        return withContext(Dispatchers.Main) {
+        return runCaptureWithWatchdog { captureProPairOnMain() }
+    }
+
+    private suspend fun captureProPairOnMain(): ProCaptureResult =
+        withContext(Dispatchers.Main) {
             when (boundOutputFormat) {
-                ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> captureFilesToPair(dual = true)
+                ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> captureRawWithSentinel(dual = true)
                 ImageCapture.OUTPUT_FORMAT_RAW -> ProCaptureResult(
                     jpegBytes = null,
-                    rawDngBytes = captureFilesToPair(dual = false).rawDngBytes,
+                    rawDngBytes = captureRawWithSentinel(dual = false).rawDngBytes,
                 )
                 else -> ProCaptureResult(
-                    jpegBytes = captureJpegBytes(),
+                    jpegBytes = captureJpegBytesOnMain(),
                     rawDngBytes = null,
                 )
             }
         }
+
+    /**
+     * Sentinel-guarded RAW capture (DESIGN.md section 7.3): the probe id is
+     * committed before the HAL file capture and cleared after; a crash in
+     * between blacklists RAW for this fingerprint on next launch.
+     */
+    private suspend fun captureRawWithSentinel(dual: Boolean): ProCaptureResult {
+        sentinel.beginProbe(PROBE_RAW_CAPTURE)
+        try {
+            return captureFilesToPair(dual)
+        } finally {
+            sentinel.clear()
+        }
+    }
+
+    /**
+     * Runs a capture under the 10 s watchdog (DESIGN.md section 7.4). On
+     * timeout the camera session is reset (rebind with the stored bind
+     * parameters) before the timeout exception propagates to the caller.
+     */
+    private suspend fun <T> runCaptureWithWatchdog(block: suspend () -> T): T {
+        try {
+            return watchdog.run { block() }
+        } catch (e: CameraCaptureException) {
+            if (e.isWatchdogTimeout) {
+                resetSessionAfterWatchdog()
+            }
+            throw e
+        }
+    }
+
+    private suspend fun resetSessionAfterWatchdog() {
+        val session = boundSession
+        val provider = cameraProvider
+        if (session == null || provider == null) {
+            Log.w(TAG, "Watchdog timeout but no stored session/provider to reset with.")
+            return
+        }
+        withContext(Dispatchers.Main) {
+            runCatching {
+                bindLocked(
+                    provider,
+                    session.lifecycleOwner,
+                    session.selector,
+                    session.facing,
+                    session.targetRotation,
+                    session.extension,
+                    session.ultraHdr,
+                    session.rawCapture,
+                    session.extensionsManager,
+                )
+            }.onFailure {
+                Log.w(TAG, "Session reset after watchdog timeout failed.", it)
+            }
+        }
+        Log.w(TAG, "Watchdog timeout: camera session was reset.")
     }
 
     /**
@@ -995,6 +1105,7 @@ class AndroidCameraController @Inject constructor(
         cameraProvider?.unbindAll()
         boundCamera = null
         videoCapture = null
+        boundSession = null
         _surfaceRequests.value = null
         _activeFacing.value = null
         _isBound.value = false
@@ -1049,5 +1160,9 @@ class AndroidCameraController @Inject constructor(
 
     private companion object {
         const val TAG = "OmniCamCamera"
+
+        /** Crash-sentinel probe ids (DESIGN.md section 7.3). */
+        const val PROBE_RAW_CAPTURE = "raw_capture"
+        const val PROBE_EXTENSION_PREFIX = "extension_"
     }
 }
