@@ -1,0 +1,27 @@
+# F-Droid submission metadata for OmniCam.
+# Validate with: fdroidserver lint metadata/org.omnicam.yml
+# (after building the APK; see PROGRESS.md M12 runbook).
+
+Categories:
+  - Graphics
+
+License: Apache-2.0
+
+WebSite: https://github.com/chaitalisalunkhe1611-png/OMNICAM
+SourceCode: https://github.com/chaitalisalunkhe1611-png/OMNICAM
+IssueTracker: https://github.com/chaitalisalunkhe1611-png/OMNICAM/issues
+
+AutoName: OmniCam
+
+RepoType: git
+Repo: https://github.com/chaitalisalunkhe1611-png/OMNICAM.git
+
+Builds:
+  - versionName: 1.0.0
+    versionCode: 1
+    commit: 1.0.0
+    gradle:
+      - fossRelease
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags

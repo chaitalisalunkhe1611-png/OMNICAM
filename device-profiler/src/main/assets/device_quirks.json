@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "quirks": [
+    {
+      "id": "SAMSUNG_A52S_BROKEN_EXTENSIONS",
+      "match": {
+        "manufacturer": "samsung",
+        "models": ["SM-A528B", "SM-A528N"],
+        "minApi": 30,
+        "maxApi": 37
+      },
+      "actions": {
+        "disableExtensions": ["HDR", "BOKEH"],
+        "forceCameraXOnly": true
+      },
+      "reason": "Native HAL crash in OEM HDR/Bokeh vendor library."
+    },
+    {
+      "id": "VIVO_LARGE_ZERO_PADDED_JPEG",
+      "match": {
+        "manufacturer": "vivo",
+        "models": ["V2244A", "V2245A"]
+      },
+      "actions": {
+        "stripTrailingJpegZeroBytes": true
+      },
+      "reason": "HAL outputs 37 MB zero-padded JPEG buffers."
+    },
+    {
+      "id": "SAMSUNG_S25U_TELE_RAW_STRIPE_GUARD",
+      "match": {
+        "manufacturer": "samsung",
+        "models": ["SM-S938B", "SM-S938U"],
+        "cameraFacing": "BACK",
+        "lensLabel": "TELE"
+      },
+      "actions": {
+        "warnOnRawCapture": true
+      },
+      "reason": "Unit/firmware-dependent purple-stripe RAW artifact reported on 3x/5x tele."
+    }
+  ]
+}
