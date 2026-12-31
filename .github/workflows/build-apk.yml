@@ -109,8 +109,20 @@ jobs:
                       xml_reports.append(f"=== {p} ===\n{content[:4000]}")
 
           combined = log_text[-45000:]
+          diag_lines = []
+          for idx, line in enumerate(log_text.splitlines()):
+              if any(tok in line for tok in ("FAILED", "e: ", "* What went wrong:", "> Could not ", "FAILURES", "FAILURE:")):
+                  start = max(0, idx - 1)
+                  end = min(len(log_text.splitlines()), idx + 6)
+                  diag_lines.append(f"[L{idx+1}] " + "\n".join(log_text.splitlines()[start:end]))
+          diag_block = "\n---\n".join(diag_lines)[:25000]
+          parts = []
+          if diag_block:
+              parts.append("--- Extracted Diagnostics ---\n" + diag_block)
           if xml_reports:
-              combined += "\n\n--- Failing Test XML ---\n" + "\n".join(xml_reports)[:15000]
+              parts.append("--- Failing Test XML ---\n" + "\n".join(xml_reports)[:15000])
+          parts.append("--- Build Log Tail ---\n" + log_text[-20000:])
+          combined = "\n\n".join(parts)
 
           payload = json.dumps({
               "name": "CI Failure Log",
@@ -120,7 +132,7 @@ jobs:
               "output": {
                   "title": "Gradle failure log tail",
                   "summary": "Captured Gradle failure output for diagnosis.",
-                  "text": combined[-60000:] or "(no log captured)",
+                  "text": combined[:60000] or "(no log captured)",
               },
           }).encode("utf-8")
 

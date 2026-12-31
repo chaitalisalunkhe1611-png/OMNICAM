@@ -401,7 +401,7 @@ class AndroidCameraController @Inject constructor(
         }
     }
 
-    private val exposureObserver = Observer<ExposureState> { state ->
+    private fun updateExposureState(state: ExposureState?) {
         if (state != null) {
             _exposureIndex.value = state.exposureCompensationIndex
             val range = state.exposureCompensationRange
@@ -541,7 +541,7 @@ class AndroidCameraController @Inject constructor(
 
             boundCamera = camera
             camera.cameraInfo.zoomState.observeForever(zoomObserver)
-            camera.cameraInfo.exposureState.observeForever(exposureObserver)
+            updateExposureState(camera.cameraInfo.exposureState)
             camera.cameraInfo.torchState.observeForever(torchObserver)
             _hasFlashUnit.value = camera.cameraInfo.hasFlashUnit()
             _activeExtension.value = VendorExtension.NONE
@@ -648,7 +648,7 @@ class AndroidCameraController @Inject constructor(
             ?: provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
         boundCamera = camera
         camera.cameraInfo.zoomState.observeForever(zoomObserver)
-        camera.cameraInfo.exposureState.observeForever(exposureObserver)
+        updateExposureState(camera.cameraInfo.exposureState)
         camera.cameraInfo.torchState.observeForever(torchObserver)
         _hasFlashUnit.value = camera.cameraInfo.hasFlashUnit()
         _activeExtension.value = boundExtension
@@ -754,7 +754,9 @@ class AndroidCameraController @Inject constructor(
     override fun setExposureCompensationIndex(index: Int) {
         val camera = boundCamera ?: return
         val range = _exposureRange.value
-        camera.cameraControl.setExposureCompensationIndex(index.coerceIn(range.first, range.last))
+        val clamped = index.coerceIn(range.first, range.last)
+        camera.cameraControl.setExposureCompensationIndex(clamped)
+        _exposureIndex.value = clamped
     }
 
     override fun setTorchEnabled(enabled: Boolean) {
@@ -783,7 +785,11 @@ class AndroidCameraController @Inject constructor(
                         state.focusDistanceDiopters
                 } else {
                     captureRequest[CaptureRequest.CONTROL_AF_MODE] =
-                        CaptureRequest.CONTROL_AF_MODE_ON
+                        if (videoCapture != null) {
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                        } else {
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                        }
                     clearCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE)
                 }
                 if (state.wbManual) {
@@ -796,7 +802,7 @@ class AndroidCameraController @Inject constructor(
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF
                 } else {
                     captureRequest[CaptureRequest.CONTROL_AWB_MODE] =
-                        CaptureRequest.CONTROL_AWB_MODE_ON
+                        CaptureRequest.CONTROL_AWB_MODE_AUTO
                     clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_GAINS)
                     clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE)
                 }
@@ -817,8 +823,11 @@ class AndroidCameraController @Inject constructor(
             throw CameraVideoException("A recording is already in progress.")
         }
         _videoError.value = null
-        val outputOptions = createVideoOutputOptions()
-        val pending = capture.output.prepareRecording(context, outputOptions)
+        val pending = when (val outputOptions = createVideoOutputOptions()) {
+            is MediaStoreOutputOptions -> capture.output.prepareRecording(context, outputOptions)
+            is FileOutputOptions -> capture.output.prepareRecording(context, outputOptions)
+            else -> throw CameraVideoException("Unsupported video output options: $outputOptions")
+        }
         if (audioEnabled &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -1063,7 +1072,7 @@ class AndroidCameraController @Inject constructor(
         try {
             suspendCancellableCoroutine<Unit> { continuation ->
                 var remaining = if (dual) 2 else 1
-                val callback = object : ImageCapture.OnImageSavedCallback() {
+                val callback = object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(results: ImageCapture.OutputFileResults) {
                         remaining -= 1
                         if (remaining == 0 && continuation.isActive) {
@@ -1128,13 +1137,11 @@ class AndroidCameraController @Inject constructor(
         boundCamera = null
         if (Looper.myLooper() == Looper.getMainLooper()) {
             infoToUnobserve?.zoomState?.removeObserver(zoomObserver)
-            infoToUnobserve?.exposureState?.removeObserver(exposureObserver)
             infoToUnobserve?.torchState?.removeObserver(torchObserver)
             cameraToUnbind?.unbindAll()
         } else {
             Handler(Looper.getMainLooper()).post {
                 infoToUnobserve?.zoomState?.removeObserver(zoomObserver)
-                infoToUnobserve?.exposureState?.removeObserver(exposureObserver)
                 infoToUnobserve?.torchState?.removeObserver(torchObserver)
                 cameraToUnbind?.unbindAll()
             }
@@ -1145,6 +1152,9 @@ class AndroidCameraController @Inject constructor(
         _activeFacing.value = null
         _isBound.value = false
         _hasFlashUnit.value = false
+        _exposureIndex.value = 0
+        _exposureRange.value = 0..0
+        _exposureStep.value = 0f
         _torchEnabled.value = false
         _activeExtension.value = VendorExtension.NONE
         _isRecording.value = false
@@ -1156,12 +1166,10 @@ class AndroidCameraController @Inject constructor(
         if (info != null) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 info.zoomState.removeObserver(zoomObserver)
-                info.exposureState.removeObserver(exposureObserver)
                 info.torchState.removeObserver(torchObserver)
             } else {
                 Handler(Looper.getMainLooper()).post {
                     info.zoomState.removeObserver(zoomObserver)
-                    info.exposureState.removeObserver(exposureObserver)
                     info.torchState.removeObserver(torchObserver)
                 }
             }
