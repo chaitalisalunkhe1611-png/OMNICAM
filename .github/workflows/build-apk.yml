@@ -72,9 +72,21 @@ jobs:
             VARIANT="fossDebug"
           fi
           if [[ "$VARIANT" == "all" ]]; then
-            ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace
+            ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace 2>&1 | tee build-output.log
           else
-            ./gradlew assemble${VARIANT} --stacktrace
+            ./gradlew assemble${VARIANT} --stacktrace 2>&1 | tee build-output.log
+          fi
+          echo "BUILD_EXIT_CODE=${PIPESTATUS[0]}" >> build-output.log
+
+      - name: Publish build summary
+        if: always()
+        run: |
+          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f build-output.log ]; then
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            tail -300 build-output.log >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Upload APK
