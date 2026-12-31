@@ -38,6 +38,7 @@ import org.omnicam.profiler.model.OemExtension
 import org.omnicam.profiler.model.ProfileMath
 import org.omnicam.profiler.model.RawFormat
 import org.omnicam.profiler.model.SystemInfo
+import org.omnicam.ui.camera.lensPillsDescription
 import org.omnicam.ui.flavor.FlavorInfo
 import org.omnicam.ui.theme.OmniCamTheme
 
@@ -124,11 +125,10 @@ fun SkeletonScreen(
                         )
                         InfoLine(
                             "Performance class",
-                            if (env.mediaPerformanceClass > 0) {
-                                "MPC ${env.mediaPerformanceClass}"
-                            } else {
-                                "Not reported on this API level"
-                            },
+                            ProfileMath.mediaPerformanceClassLabel(
+                                apiLevel = env.apiLevel,
+                                mediaPerformanceClass = env.mediaPerformanceClass,
+                            ),
                         )
                         InfoLine(
                             "Camera hardware",
@@ -191,7 +191,7 @@ fun SkeletonScreen(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = "Live viewfinder with lens pills (0.6x/1x/3x), tap-to-focus, pinch-to-zoom, flash control and one-tap photo/video capture.",
+                        text = lensPillsDescription(profile),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -296,8 +296,10 @@ class SettingsEngineTest {
 
     @Test
     fun `slow measured storage forces tier 0 video`() {
+        // Storage below 90 MB/s (the fsync-calibrated tier-0 floor)
+        // forces entry-level video even on a flagship profile.
         val slowProfile = pixelLevel3.copy(
-            benchmarks = pixelLevel3.benchmarks.copy(storageWriteMBps = 100.0),
+            benchmarks = pixelLevel3.benchmarks.copy(storageWriteMBps = 80.0),
         )
         val result = plan(slowProfile, mode = CaptureMode.VIDEO)
         assertEquals("1920x1080", result.resolution)

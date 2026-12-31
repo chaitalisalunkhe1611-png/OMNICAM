@@ -25,7 +25,8 @@ class DeviceTierCalculatorTest {
 
     private fun tier(
         cameras: List<CameraSensorProfile>,
-        totalRamMb: Int = 8192,
+        // Default is a realistic *usable* RAM value for a physical 8 GB phone.
+        totalRamMb: Int = 7100,
         isLowRamDevice: Boolean = false,
         mediaPerformanceClass: Int = 0,
         storageWriteMBps: Double? = null,
@@ -59,10 +60,78 @@ class DeviceTierCalculatorTest {
     }
 
     @Test
-    fun `four gigabytes or less is tier 0`() {
+    fun `three and a half gigabytes of usable RAM or less is tier 0`() {
         assertEquals(
             0,
-            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 4096),
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 3600),
+        )
+    }
+
+    @Test
+    fun `usable RAM just below the tier-0 ceiling is tier 0`() {
+        // 3600 MB is the ceiling: 3599 MB must still be Entry.
+        assertEquals(
+            0,
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 3599),
+        )
+    }
+
+    @Test
+    fun `tier-0 RAM boundary: 3600 MB is Entry, 3601 MB is Budget`() {
+        // 3600 MB exactly hits the ceiling -> Entry.
+        assertEquals(
+            0,
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 3600),
+        )
+        // 3601 MB clears the ceiling but is below the Tier-2 cutoff (5120 MB)
+        // -> Budget (Tier 1), not Tier 2.
+        assertEquals(
+            1,
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 3601),
+        )
+    }
+
+
+
+    @Test
+    fun `tier-2 RAM boundary is calibrated for usable RAM`() {
+        // 5119 MB usable is below the Tier-2 cutoff -> Tier 1.
+        assertEquals(
+            1,
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 5119),
+        )
+        // 5120 MB usable is the exact cutoff -> Tier 2.
+        assertEquals(
+            2,
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 5120),
+        )
+    }
+
+    @Test
+    fun `tier-3 RAM boundary is calibrated for usable RAM`() {
+        // 6899 MB usable is below the Tier-3 cutoff -> Tier 2.
+        assertEquals(
+            2,
+            tier(listOf(camera(HardwareLevel.LEVEL_3, raw = true)), totalRamMb = 6899),
+        )
+        // 6900 MB usable is the exact cutoff -> Tier 3.
+        assertEquals(
+            3,
+            tier(listOf(camera(HardwareLevel.LEVEL_3, raw = true)), totalRamMb = 6900),
+        )
+    }
+
+    @Test
+    fun `real 8gb phone usable RAM reaches tier 3`() {
+        // A physical 8 GB phone reports ~7000-7400 MB usable; with a fast
+        // probe it must reach Tier 3, not stall at Tier 2.
+        assertEquals(
+            3,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 7200,
+                storageWriteMBps = 900.0,
+            ),
         )
     }
 
@@ -70,7 +139,7 @@ class DeviceTierCalculatorTest {
     fun `limited without raw is tier 1`() {
         assertEquals(
             1,
-            tier(listOf(camera(HardwareLevel.LIMITED, raw = false)), totalRamMb = 6144),
+            tier(listOf(camera(HardwareLevel.LIMITED, raw = false)), totalRamMb = 5500),
         )
     }
 
@@ -78,7 +147,7 @@ class DeviceTierCalculatorTest {
     fun `full without raw stays tier 1`() {
         assertEquals(
             1,
-            tier(listOf(camera(HardwareLevel.FULL, raw = false)), totalRamMb = 8192),
+            tier(listOf(camera(HardwareLevel.FULL, raw = false)), totalRamMb = 7100),
         )
     }
 
@@ -86,7 +155,7 @@ class DeviceTierCalculatorTest {
     fun `full with raw and 8gb is tier 2`() {
         assertEquals(
             2,
-            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 8192),
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 7100),
         )
     }
 
@@ -94,7 +163,7 @@ class DeviceTierCalculatorTest {
     fun `level 3 with raw but only 6gb is tier 2`() {
         assertEquals(
             2,
-            tier(listOf(camera(HardwareLevel.LEVEL_3, raw = true)), totalRamMb = 6144),
+            tier(listOf(camera(HardwareLevel.LEVEL_3, raw = true)), totalRamMb = 5500),
         )
     }
 
@@ -116,7 +185,7 @@ class DeviceTierCalculatorTest {
             3,
             tier(
                 listOf(camera(HardwareLevel.LIMITED, raw = false)),
-                totalRamMb = 8192,
+                totalRamMb = 7100,
                 mediaPerformanceClass = 34,
             ),
         )
@@ -129,31 +198,134 @@ class DeviceTierCalculatorTest {
             tier(
                 listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
                 totalRamMb = 12288,
-                storageWriteMBps = 100.0,
+                storageWriteMBps = 89.0,
             ),
         )
     }
 
     @Test
-    fun `mid measured storage caps flagship at tier 2`() {
+    fun `fsync storage just below the tier-0 ceiling is tier 0`() {
+        assertEquals(
+            0,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = 89.9,
+            ),
+        )
+    }
+
+    @Test
+    fun `fsync storage at the tier-0 ceiling is tier 1`() {
+        // 90 MB/s is the exact cutoff: not < 90, so not Tier 0; but
+        // below the Tier-2 cutoff (140 MB/s), so Tier 1.
+        assertEquals(
+            1,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = 90.0,
+            ),
+        )
+    }
+
+    @Test
+    fun `mid-range fsync storage caps flagship at tier 2`() {
+        // 200 MB/s is a typical mid-range UFS fsync number.
         assertEquals(
             2,
             tier(
                 listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
                 totalRamMb = 12288,
-                storageWriteMBps = 500.0,
+                storageWriteMBps = 200.0,
             ),
         )
     }
 
     @Test
-    fun `slow measured storage caps mid-range at tier 1`() {
+    fun `tier-2 storage boundary is calibrated for fsync`() {
         assertEquals(
             1,
             tier(
                 listOf(camera(HardwareLevel.FULL, raw = true)),
+                totalRamMb = 7100,
+                storageWriteMBps = 139.9,
+            ),
+        )
+        assertEquals(
+            2,
+            tier(
+                listOf(camera(HardwareLevel.FULL, raw = true)),
+                totalRamMb = 7100,
+                storageWriteMBps = 140.0,
+            ),
+        )
+    }
+
+    @Test
+    fun `tier-3 storage boundary is calibrated for fsync`() {
+        assertEquals(
+            2,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = 349.9,
+            ),
+        )
+        assertEquals(
+            3,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = 350.0,
+            ),
+        )
+    }
+
+    @Test
+    fun `capable level3 raw device with mid-range fsync is not budget`() {
+        // The exact regression: LEVEL_3 + RAW on a capable device whose
+        // fsync probe reads ~180 MB/s must not be demoted to Tier 1.
+        assertEquals(
+            2,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
                 totalRamMb = 8192,
-                storageWriteMBps = 200.0,
+                storageWriteMBps = 180.0,
+            ),
+        )
+    }
+
+    @Test
+    fun `zero storage sentinel never lowers the tier`() {
+        // The benchmark's "not measured" default is 0.0; it must behave as
+        // unknown, not as an infinitely slow disk.
+        assertEquals(
+            3,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = 0.0,
+            ),
+        )
+    }
+
+    @Test
+    fun `negative or NaN storage sentinel never lowers the tier`() {
+        assertEquals(
+            3,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = -1.0,
+            ),
+        )
+        assertEquals(
+            3,
+            tier(
+                listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
+                totalRamMb = 12288,
+                storageWriteMBps = Double.NaN,
             ),
         )
     }
@@ -180,7 +352,7 @@ class DeviceTierCalculatorTest {
                     camera(HardwareLevel.FULL, raw = true),
                     camera(HardwareLevel.LEGACY, raw = false, facing = LensFacing.FRONT),
                 ),
-                totalRamMb = 8192,
+                totalRamMb = 7100,
             ),
         )
     }

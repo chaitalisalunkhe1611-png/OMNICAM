@@ -32,6 +32,23 @@ class MediaStoreWriterHelpersTest {
     }
 
     @Test
+    fun displayNameFor_includesMilliseconds_forCollisionSafety() {
+        // Millisecond-resolution timestamp prevents collisions for rapid
+        // single captures that land in the same second.
+        val name = displayNameFor(1_700_000_000_123L)
+        assertTrue(name.endsWith("_123.jpg"))
+    }
+
+    @Test
+    fun displayNameFor_twoCapturesSameSecond_haveDistinctNames() {
+        // Two captures 200 ms apart must not collide.
+        val first = displayNameFor(1_700_000_000_000L)
+        val second = displayNameFor(1_700_000_000_200L)
+        assertNotSame(first, second)
+        assertNotEquals(first, second)
+    }
+
+    @Test
     fun displayNameFor_burstIndex_appendsBurstSuffix() {
         assertTrue(displayNameFor(1_700_000_000_000L, burstIndex = 3).contains("_burst03.jpg"))
         assertTrue(displayNameFor(1_700_000_000_000L, burstIndex = 12).contains("_burst12.jpg"))

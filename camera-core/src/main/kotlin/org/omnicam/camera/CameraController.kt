@@ -910,7 +910,9 @@ class AndroidCameraController @Inject constructor(
     }
 
     private fun videoFileName(): String {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        // Millisecond-resolution stamp prevents filename collisions for rapid
+        // video starts that land in the same second.
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         return "omnicam_VID_$stamp.mp4"
     }
 

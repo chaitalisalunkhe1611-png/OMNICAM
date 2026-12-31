@@ -116,7 +116,12 @@ data class CameraSensorProfile(
     val zoomRatioRange: List<Double> = listOf(1.0, 1.0),
     /** Largest advertised JPEG output size as `"WxH"`, or null when no JPEG sizes exist. */
     val maxJpegResolution: String? = null,
-    /** Largest advertised YUV_420_888 output size as `"WxH"`, used as the video ceiling proxy. */
+    /**
+     * Largest advertised video encoder size as `"WxH"` (MediaRecorder /
+     * EncoderProfiles / CamcorderProfile), falling back to the largest
+     * YUV_420_888 size only when no encoder size exists. Used as the
+     * video ceiling for settings-engine planning.
+     */
     val maxVideoResolution: String? = null,
     val supportedVideoFps: List<Int> = emptyList(),
     val extensions: List<OemExtension> = emptyList(),
