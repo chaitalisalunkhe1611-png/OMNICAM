@@ -228,14 +228,16 @@ class DefaultDeviceProfilerRepositoryTest {
 
     @Test
     fun `slow measured storage recomputes tier down`() = runTest {
+        // Storage below 90 MB/s (the fsync-calibrated tier-0 floor)
+        // drags a flagship-shaped audit down to tier 0.
         val profiler = FakeProfiler(auditedProfile(tier = 3))
         val cache = FakeCache()
-        val benchmark = FakeBenchmark(100.0)
+        val benchmark = FakeBenchmark(80.0)
         val repository = repository(profiler, cache, benchmark)
 
         val result = repository.loadProfile()
 
-        assertEquals(100.0, result.benchmarks.storageWriteMBps, 0.001)
+        assertEquals(80.0, result.benchmarks.storageWriteMBps, 0.001)
         assertEquals(0, result.deviceTier)
     }
 
