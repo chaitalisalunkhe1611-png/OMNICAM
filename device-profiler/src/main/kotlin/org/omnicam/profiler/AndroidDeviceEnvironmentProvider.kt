@@ -37,6 +37,10 @@ class AndroidDeviceEnvironmentProvider @Inject constructor(
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
         }.getOrDefault(false)
 
+        val isLowRamDevice = runCatching {
+            activityManager?.isLowRamDevice
+        }.getOrNull() ?: false
+
         return DeviceEnvironmentFactory.create(
             fingerprint = Build.FINGERPRINT.orEmpty(),
             manufacturer = Build.MANUFACTURER.orEmpty(),
@@ -44,7 +48,7 @@ class AndroidDeviceEnvironmentProvider @Inject constructor(
             device = Build.DEVICE.orEmpty(),
             apiLevel = Build.VERSION.SDK_INT,
             totalMemBytes = memoryInfo.totalMem,
-            isLowRamDevice = memoryInfo.isLowRamDevice,
+            isLowRamDevice = isLowRamDevice,
             hasCameraHardware = hasCamera,
             mediaPerformanceClass = mediaPerformanceClass,
         )

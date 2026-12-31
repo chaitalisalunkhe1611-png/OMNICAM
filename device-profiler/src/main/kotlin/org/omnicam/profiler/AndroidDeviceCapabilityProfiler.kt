@@ -198,8 +198,11 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             0
         } else {
             ProfileMath.stallDurationMs(
-                runCatching { streamMap?.getOutputStallDuration(stallFormat) ?: 0L }
-                    .getOrDefault(0L)
+                runCatching {
+                    streamMap?.getOutputSizes(stallFormat)
+                        ?.maxOfOrNull { size -> streamMap.getOutputStallDuration(stallFormat, size) }
+                        ?: 0L
+                }.getOrDefault(0L)
             )
         }
 
