@@ -77,13 +77,21 @@ class DeviceTierCalculatorTest {
     }
 
     @Test
-    fun `usable RAM just above the tier-0 ceiling is not tier 0`() {
-        // 3601 MB clears the Entry cutoff.
+    fun `tier-0 RAM boundary: 3600 MB is Entry, 3601 MB is Budget`() {
+        // 3600 MB exactly hits the ceiling -> Entry.
         assertEquals(
-            2,
+            0,
+            tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 3600),
+        )
+        // 3601 MB clears the ceiling but is below the Tier-2 cutoff (5120 MB)
+        // -> Budget (Tier 1), not Tier 2.
+        assertEquals(
+            1,
             tier(listOf(camera(HardwareLevel.FULL, raw = true)), totalRamMb = 3601),
         )
     }
+
+
 
     @Test
     fun `tier-2 RAM boundary is calibrated for usable RAM`() {
@@ -208,10 +216,11 @@ class DeviceTierCalculatorTest {
     }
 
     @Test
-    fun `fsync storage at the tier-0 ceiling is not tier 0`() {
-        // 90 MB/s is the exact cutoff.
+    fun `fsync storage at the tier-0 ceiling is tier 1`() {
+        // 90 MB/s is the exact cutoff: not < 90, so not Tier 0; but
+        // below the Tier-2 cutoff (140 MB/s), so Tier 1.
         assertEquals(
-            2,
+            1,
             tier(
                 listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
                 totalRamMb = 12288,
@@ -240,7 +249,7 @@ class DeviceTierCalculatorTest {
             tier(
                 listOf(camera(HardwareLevel.FULL, raw = true)),
                 totalRamMb = 7100,
-                storageWriteMBps = 139.0,
+                storageWriteMBps = 139.9,
             ),
         )
         assertEquals(
@@ -260,7 +269,7 @@ class DeviceTierCalculatorTest {
             tier(
                 listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
                 totalRamMb = 12288,
-                storageWriteMBps = 350.0,
+                storageWriteMBps = 349.9,
             ),
         )
         assertEquals(
@@ -268,7 +277,7 @@ class DeviceTierCalculatorTest {
             tier(
                 listOf(camera(HardwareLevel.LEVEL_3, raw = true)),
                 totalRamMb = 12288,
-                storageWriteMBps = 350.1,
+                storageWriteMBps = 350.0,
             ),
         )
     }

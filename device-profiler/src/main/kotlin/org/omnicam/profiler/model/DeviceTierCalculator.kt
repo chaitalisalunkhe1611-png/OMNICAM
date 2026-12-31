@@ -101,7 +101,7 @@ object DeviceTierCalculator {
         if (
             flagshipHal &&
             totalRamMb >= TIER3_MIN_RAM_MB &&
-            (measuredStorageMBps == null || measuredStorageMBps > TIER3_MIN_STORAGE_MBPS)
+            (measuredStorageMBps == null || measuredStorageMBps >= TIER3_MIN_STORAGE_MBPS)
         ) {
             return 3
         }
@@ -110,7 +110,7 @@ object DeviceTierCalculator {
         if (
             strongHal &&
             totalRamMb >= TIER2_MIN_RAM_MB &&
-            (measuredStorageMBps == null || measuredStorageMBps > TIER2_MIN_STORAGE_MBPS)
+            (measuredStorageMBps == null || measuredStorageMBps >= TIER2_MIN_STORAGE_MBPS)
         ) {
             return 2
         }
