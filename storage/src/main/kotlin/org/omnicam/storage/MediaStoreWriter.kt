@@ -9,6 +9,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +74,7 @@ class AndroidMediaStoreWriter @Inject constructor(
         }
 
     /** API 29+ scoped storage: pending MediaStore row, bytes, EXIF, publish. */
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun saveModern(jpeg: JpegToSave): SavedPhoto {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -122,6 +124,7 @@ class AndroidMediaStoreWriter @Inject constructor(
         file.writeBytes(jpeg.bytes)
         applyExifToFile(file, jpeg)
 
+        @Suppress("DEPRECATION")
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DATA, file.absolutePath)
             put(MediaStore.Images.Media.DISPLAY_NAME, file.name)

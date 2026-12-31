@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.util.Log
 import android.util.Size
+import androidx.camera.camera2.interop.cameraId
 import androidx.camera.core.CameraSelector
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
@@ -144,9 +145,13 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> HardwareLevel.LEGACY
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> HardwareLevel.FULL
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> HardwareLevel.LEVEL_3
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> HardwareLevel.EXTERNAL
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> HardwareLevel.LIMITED
-            else -> {
+            else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                levelValue == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL
+            ) {
+                HardwareLevel.EXTERNAL
+            } else if (levelValue == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED) {
+                HardwareLevel.LIMITED
+            } else {
                 Log.w(TAG, "Camera $cameraId: unknown hardware level=$levelValue, assuming LIMITED.")
                 HardwareLevel.LIMITED
             }
@@ -219,21 +224,24 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             ) || rawFormats.isNotEmpty(),
             preferredRawFormat = preferredRaw,
             rawStallDurationMs = rawStallMs,
-            supportsUltraHdr = sizesFor(ImageFormat.JPEG_R).isNotEmpty(),
+            supportsUltraHdr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                sizesFor(ImageFormat.JPEG_R).isNotEmpty(),
             // The DYNAMIC_RANGE_TEN_BIT capability is the portable signal that
             // 10-bit dynamic-range profiles (incl. HLG10) are available.
-            supportsTenBitHlg = capabilities.contains(
-                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT
-            ),
+            supportsTenBitHlg = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                capabilities.contains(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT
+                ),
             supportsOis = safe(
                 CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
             )?.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
             supportsPreviewStab = videoStabModes?.contains(
                 CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON
             ) == true,
-            supportsHardwareLlb = aeModes?.contains(
-                CameraCharacteristics.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY
-            ) == true,
+            supportsHardwareLlb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                aeModes?.contains(
+                    CameraCharacteristics.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY
+                ) == true,
             isoRange = safe(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
                 ?.let { listOf(it.lower, it.upper) } ?: listOf(0, 0),
             maxAnalogIso = safe(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY) ?: 0,
@@ -347,7 +355,7 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             val activityManager = context
                 .getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 ?: return false
-            activityManager.getHistoricalProcessExitReasons(context.packageName)
+            activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 10)
                 .any { it.description?.contains("MemoryLimiter") == true }
         }.getOrDefault(false)
     }

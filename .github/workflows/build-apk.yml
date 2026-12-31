@@ -1,0 +1,116 @@
+name: Build OmniCam APK
+
+on:
+  push:
+    branches:
+      - main
+      - arena/81254447-omnicam
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Build variant to assemble"
+        required: true
+        default: "fossDebug"
+        type: choice
+        options:
+          - fossDebug
+          - playDebug
+          - fossRelease
+          - all
+
+jobs:
+  build:
+    name: Test & Build (${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-37.1 build-tools;36.0.0"
+          log-accepted-android-sdk-licenses: false
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        env:
+          VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }}
+        run: |
+          set -euo pipefail
+          case "$VARIANT" in
+            playDebug)
+              ./gradlew testPlayDebugUnitTest --stacktrace
+              ;;
+            all)
+              ./gradlew testFossDebugUnitTest testPlayDebugUnitTest --stacktrace
+              ;;
+            *)
+              ./gradlew testFossDebugUnitTest --stacktrace
+              ;;
+          esac
+
+      - name: Assemble APK(s)
+        env:
+          VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }}
+        run: |
+          set -euo pipefail
+          case "$VARIANT" in
+            fossDebug)
+              ./gradlew assembleFossDebug --stacktrace
+              ;;
+            playDebug)
+              ./gradlew assemblePlayDebug --stacktrace
+              ;;
+            fossRelease)
+              ./gradlew assembleFossRelease --stacktrace
+              ;;
+            all)
+              ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace
+              ;;
+          esac
+
+      - name: Summarize built APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## OmniCam APK Build Summary"
+            echo ""
+            echo "| APK Filename | Size (MB) | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            shopt -s globstar nullglob
+            apks=(app/build/outputs/apk/**/*.apk)
+            if [ ${#apks[@]} -eq 0 ]; then
+              echo "No APK files found under app/build/outputs/apk/" >&2
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              name=$(basename "$apk")
+              bytes=$(stat -c%s "$apk")
+              size_mb=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
+              sha256=$(sha256sum "$apk" | awk '{print $1}')
+              echo "| \`$name\` | $size_mb MB | \`$sha256\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact(s)
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnicam-apk-${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'fossDebug' }}
+          path: app/build/outputs/apk/**/*.apk
+          retention-days: 30
+          if-no-files-found: error

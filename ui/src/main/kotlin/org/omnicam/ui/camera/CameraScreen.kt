@@ -1,9 +1,10 @@
 package org.omnicam.ui.camera
 
 import android.app.Activity
+import android.os.Build
 import android.view.Surface
 import androidx.camera.compose.CameraXViewfinder
-import androidx.camera.compose.MutableCoordinateTransformer
+import androidx.camera.viewfinder.compose.MutableCoordinateTransformer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -95,8 +96,15 @@ fun CameraScreen(
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var focusRequestId by remember { mutableIntStateOf(0) }
 
-    fun currentRotation(): Int =
-        (context as? Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+    fun currentRotation(): Int {
+        val activity = context as? Activity
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity?.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            activity?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+    }
 
     LaunchedEffect(lifecycleOwner) {
         viewModel.bindCamera(lifecycleOwner, currentRotation())
@@ -321,7 +329,7 @@ fun CameraScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     uiState.proChips.forEach { param ->
                         val selected = uiState.selectedProParam == param
-                        val manual = isManual(uiState, param)
+                        val manual = isManual(uiState, param, exposureIndex)
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50.dp))
@@ -336,7 +344,7 @@ fun CameraScreen(
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                         ) {
                             Text(
-                                text = chipLabelFor(uiState, param),
+                                text = chipLabelFor(uiState, param, exposureIndex, exposureStep),
                                 color = if (selected) Color.Black else Color.White,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = if (manual) FontWeight.Bold else FontWeight.Normal,
@@ -635,9 +643,9 @@ private fun ProDial(
     }
 }
 
-private fun isManual(state: CameraUiState, param: ProParam): Boolean = when (param) {
+private fun isManual(state: CameraUiState, param: ProParam, exposureIndex: Int): Boolean = when (param) {
     ProParam.ISO, ProParam.SHUTTER -> state.manualExposure
-    ProParam.EV -> state.exposureIndex != 0
+    ProParam.EV -> exposureIndex != 0
     ProParam.FOCUS -> state.manualFocus
     ProParam.WB -> state.manualWb
 }

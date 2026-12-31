@@ -6,6 +6,8 @@
 
 # Keep the full profile/settings model graph intact.
 -keep class org.omnicam.profiler.model.** { *; }
+-keep class org.omnicam.profiler.Quirk* { *; }
+-keep class org.omnicam.profiler.QuirksFile* { *; }
 -keep class org.omnicam.settings.model.** { *; }
 -keep class org.omnicam.camera.ManualControlState { *; }
 -keep class org.omnicam.camera.ProCaptureResult { *; }
