@@ -50,6 +50,17 @@ jobs:
             gradle-test-output.log
           retention-days: 30
 
+      - name: Publish test summary
+        if: always()
+        run: |
+          echo "## Test Results Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f gradle-test-output.log ]; then
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            tail -200 gradle-test-output.log >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+
       - name: Run Android Lint
         run: ./gradlew lintFossDebug --stacktrace || true
 
