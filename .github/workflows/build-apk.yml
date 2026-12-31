@@ -89,6 +89,18 @@ jobs:
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
+      - name: Find APK files
+        run: |
+          echo "## APK file search" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "Searching for APK files..."
+          find . -name "*.apk" -type f 2>/dev/null | head -20
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Build outputs directory:"
+          find . -path "*/build/outputs/apk" -type d 2>/dev/null
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
