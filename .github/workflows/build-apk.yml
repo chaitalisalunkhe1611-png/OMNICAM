@@ -1,0 +1,70 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: 'Build variant'
+        required: true
+        default: 'fossDebug'
+        type: choice
+        options:
+          - fossDebug
+          - playDebug
+          - fossRelease
+          - all
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew testFossDebugUnitTest --stacktrace
+
+      - name: Run Android Lint
+        run: ./gradlew lintFossDebug --stacktrace || true
+
+      - name: Build APK
+        run: |
+          if [[ "${{ github.event.inputs.variant }}" == "all" ]]; then
+            ./gradlew assembleFossDebug assemblePlayDebug assembleFossRelease --stacktrace
+          else
+            ./gradlew assemble${{ github.event.inputs.variant }} --stacktrace
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: |
+            **/build/outputs/apk/foss/debug/*.apk
+            **/build/outputs/apk/play/debug/*.apk
+            **/build/outputs/apk/foss/release/*.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: APK summary
+        run: |
+          echo "## APK artifacts" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          find . -name "*.apk" -type f | while read -r apk; do
+            size=$(du -h "$apk" | cut -f1)
+            sha=$(sha256sum "$apk" | cut -d' ' -f1)
+            echo "- \`${apk}\`: ${size}, SHA-256: \`${sha}\`" >> $GITHUB_STEP_SUMMARY
+          done

@@ -5,6 +5,9 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.CamcorderProfile
+import android.media.EncoderProfiles
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import android.util.Size
@@ -177,6 +180,32 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
             return sizes?.map { it.width to it.height } ?: emptyList()
         }
 
+        /** Encoder output sizes for a sink class (e.g. [MediaRecorder]). */
+        fun sizesForClass(sink: Class<*>): List<Pair<Int, Int>> {
+            val sizes: Array<Size>? =
+                runCatching { streamMap?.getOutputSizes(sink) }.getOrNull()
+            return sizes?.map { it.width to it.height } ?: emptyList()
+        }
+
+        // Real video encoder dimensions come from the MediaRecorder sink,
+        // cross-checked with EncoderProfiles (API 31+) / CamcorderProfile.
+        // YUV_420_888 sizes are 4:3 still buffers and are only a fallback.
+        val encoderVideoSizes = sizesForClass(MediaRecorder::class.java) +
+            encoderProfileVideoSizes() +
+            camcorderProfileVideoSizes()
+        val maxVideoResolution = ProfileMath.pickMaxVideoResolution(
+            encoderSizes = encoderVideoSizes,
+            fallbackSizes = sizesFor(ImageFormat.YUV_420_888),
+        )
+        val supportedVideoFps = ProfileMath.mergeVideoFps(
+            aeRangeUppers = safe(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.map { it.upper } ?: emptyList(),
+            highSpeedRangeUppers = runCatching {
+                streamMap?.highSpeedVideoFpsRanges?.map { it.upper } ?: emptyList()
+            }.getOrDefault(emptyList()),
+            encoderFrameRates = encoderProfileFrameRates() + camcorderProfileFrameRates(),
+        )
+
         val rawFormats = buildSet {
             if (sizesFor(ImageFormat.RAW12).isNotEmpty()) add(RawFormat.RAW12)
             if (sizesFor(ImageFormat.RAW10).isNotEmpty()) add(RawFormat.RAW10)
@@ -248,16 +277,50 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
                 listOf(1.0, 1.0)
             },
             maxJpegResolution = ProfileMath.largestResolution(sizesFor(ImageFormat.JPEG)),
-            maxVideoResolution = ProfileMath.largestResolution(
-                sizesFor(ImageFormat.YUV_420_888)
-            ),
-            supportedVideoFps = ProfileMath.distinctSortedFps(
-                safe(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                    ?.map { it.upper } ?: emptyList()
-            ),
+            maxVideoResolution = maxVideoResolution,
+            supportedVideoFps = supportedVideoFps,
             extensions = extensions,
         )
     }
+
+    /**
+     * Video sizes advertised by `EncoderProfiles` (API 31+). Empty on older
+     * APIs or when the HAL exposes no profiles; never throws.
+     */
+    private fun encoderProfileVideoSizes(): List<Pair<Int, Int>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptyList()
+        return runCatching {
+            EncoderProfiles.getSupportedProfiles().flatMap { profile ->
+                profile.videoCodecs.map { it.width to it.height }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** Frame rates advertised by `EncoderProfiles` (API 31+); empty below API 31. */
+    private fun encoderProfileFrameRates(): List<Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptyList()
+        return runCatching {
+            EncoderProfiles.getSupportedProfiles().flatMap { profile ->
+                profile.videoCodecs.flatMap { it.frameRates.toList() }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Video sizes from the legacy `CamcorderProfile` quality ladder
+     * (device-wide fallback when `EncoderProfiles` is unavailable).
+     * [CamcorderProfile] exposes no per-quality size list, so the ladder
+     * contributes frame rates only; sizes stay empty here by design.
+     */
+    private fun camcorderProfileVideoSizes(): List<Pair<Int, Int>> = emptyList()
+
+    /** Frame rates from the legacy `CamcorderProfile` quality ladder. */
+    private fun camcorderProfileFrameRates(): List<Int> = runCatching {
+        CAMCORDER_QUALITIES.flatMap { quality ->
+            runCatching { CamcorderProfile.getProfile(quality)?.videoFrameRate }
+                .getOrNull()?.let { listOf(it) } ?: emptyList()
+        }
+    }.getOrDefault(emptyList())
 
     /**
      * Reads the remaining §3 keys that have no field in the v1 schema and logs
@@ -368,6 +431,15 @@ class AndroidDeviceCapabilityProfiler @Inject constructor(
 
     private companion object {
         const val TAG = "OmniCamProfiler"
+
+        /** Legacy camcorder quality ladder probed for frame rates. */
+        val CAMCORDER_QUALITIES = listOf(
+            CamcorderProfile.QUALITY_2160P,
+            CamcorderProfile.QUALITY_1080P,
+            CamcorderProfile.QUALITY_720P,
+            CamcorderProfile.QUALITY_480P,
+            CamcorderProfile.QUALITY_LOW,
+        )
     }
 }
 

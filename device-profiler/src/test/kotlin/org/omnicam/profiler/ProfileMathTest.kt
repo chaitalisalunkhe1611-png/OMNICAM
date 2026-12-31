@@ -113,6 +113,106 @@ class ProfileMathTest {
     }
 
     @Test
+    fun `mergeVideoFps merges AE, high-speed and encoder sources`() {
+        assertEquals(
+            listOf(24, 30, 60, 120),
+            ProfileMath.mergeVideoFps(
+                aeRangeUppers = listOf(30, 60),
+                highSpeedRangeUppers = listOf(120),
+                encoderFrameRates = listOf(24),
+            ),
+        )
+    }
+
+    @Test
+    fun `mergeVideoFps is null-safe when all sources are empty`() {
+        assertEquals(emptyList(), ProfileMath.mergeVideoFps(emptyList()))
+    }
+
+    @Test
+    fun `mergeVideoFps drops zero and negative values from any source`() {
+        assertEquals(
+            listOf(30, 60),
+            ProfileMath.mergeVideoFps(
+                aeRangeUppers = listOf(30, 0, -1),
+                highSpeedRangeUppers = listOf(60, 0),
+            ),
+        )
+    }
+
+    @Test
+    fun `pickMaxVideoResolution prefers encoder sizes over YUV fallback`() {
+        // YUV_420_888 still sizes (4:3) must never outrank a real encoder size.
+        assertEquals(
+            "3840x2160",
+            ProfileMath.pickMaxVideoResolution(
+                encoderSizes = listOf(3840 to 2160, 1920 to 1080),
+                fallbackSizes = listOf(4080 to 3060), // fake YUV still buffer
+            ),
+        )
+    }
+
+    @Test
+    fun `pickMaxVideoResolution falls back to YUV when encoder list is empty`() {
+        assertEquals(
+            "4080x3060",
+            ProfileMath.pickMaxVideoResolution(
+                encoderSizes = emptyList(),
+                fallbackSizes = listOf(4080 to 3060),
+            ),
+        )
+    }
+
+    @Test
+    fun `pickMaxVideoResolution returns null when all lists are empty`() {
+        assertNull(
+            ProfileMath.pickMaxVideoResolution(
+                encoderSizes = emptyList(),
+                fallbackSizes = emptyList(),
+            ),
+        )
+    }
+
+    @Test
+    fun `mediaPerformanceClassLabel for class > 0`() {
+        assertEquals(
+            "Class 28",
+            ProfileMath.mediaPerformanceClassLabel(apiLevel = 35, mediaPerformanceClass = 28),
+        )
+    }
+
+    @Test
+    fun `mediaPerformanceClassLabel on API 35 omits unsupported text`() {
+        // API 35+ the API exists; a 0 means the OEM declared nothing.
+        assertEquals(
+            "Not declared by OEM",
+            ProfileMath.mediaPerformanceClassLabel(apiLevel = 35, mediaPerformanceClass = 0),
+        )
+        assertEquals(
+            "Not declared by OEM",
+            ProfileMath.mediaPerformanceClassLabel(apiLevel = 36, mediaPerformanceClass = 0),
+        )
+    }
+
+    @Test
+    fun `mediaPerformanceClassLabel below API 35 says unsupported`() {
+        assertEquals(
+            "Not supported on this API level",
+            ProfileMath.mediaPerformanceClassLabel(apiLevel = 34, mediaPerformanceClass = 0),
+        )
+        assertEquals(
+            "Not supported on this API level",
+            ProfileMath.mediaPerformanceClassLabel(apiLevel = 24, mediaPerformanceClass = 14),
+        // Class value is irrelevant below API 35; the API itself is not there.
+        )
+    }
+
+    @Test
+    fun `MEDIA_PERFORMANCE_CLASS_API_LEVEL constant`() {
+        assertEquals(35, ProfileMath.MEDIA_PERFORMANCE_CLASS_API_LEVEL)
+    }
+
+    @Test
     fun `stall duration converts nanoseconds to milliseconds`() {
         assertEquals(150, ProfileMath.stallDurationMs(150_000_000L))
         assertEquals(0, ProfileMath.stallDurationMs(0L))

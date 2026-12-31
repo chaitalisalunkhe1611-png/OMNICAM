@@ -31,7 +31,13 @@ object SettingsEngine {
     private const val HEADROOM_CRITICAL = 1.0f
     private const val HEADROOM_HIGH = 0.95f
     private const val HEADROOM_BURST_LIMIT = 0.85f
-    private const val STORAGE_TIER0_MAX_MBPS = 150.0
+    /**
+     * Video-tier floor consistent with the fsync calibration in
+     * [org.omnicam.profiler.DeviceTierCalculator] (Tier 0 < 90 MB/s):
+     * a measured storage speed below 90 MB/s forces entry-level video as
+     * defense in depth. An unmeasured `0.0` probe does not penalize.
+     */
+    private const val STORAGE_TIER0_MAX_MBPS = 90.0
 
     private const val RES_1080P = "1920x1080"
     private const val RES_4K = "3840x2160"

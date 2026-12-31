@@ -101,6 +101,35 @@ fun lensOptionsFor(
 fun List<CameraLensOption>.mainOrFirst(): CameraLensOption? =
     firstOrNull { it.isMain } ?: firstOrNull()
 
+/**
+ * Home-screen camera-card description derived from the hardware-detected
+ * lenses in [profile] (never a hardcoded `0.6x/1x/3x` claim — single-lens
+ * and dual-lens devices must not advertise lenses they do not have).
+ * Returns a generic line until the audit has run.
+ */
+fun lensPillsDescription(profile: DeviceProfile?): String {
+    if (profile == null) {
+        return "Live viewfinder with lens pills for the lenses detected on this device, " +
+            "tap-to-focus, pinch-to-zoom, flash control and one-tap photo/video capture."
+    }
+    val backOptions = lensOptionsFor(profile, CameraLensFacing.BACK)
+    return when {
+        backOptions.isEmpty() ->
+            "Live viewfinder with tap-to-focus, pinch-to-zoom, flash control and " +
+                "one-tap photo/video capture."
+        backOptions.size == 1 ->
+            "Live viewfinder with a single ${backOptions.single().pillLabel} lens detected " +
+                "on this device, tap-to-focus, pinch-to-zoom, flash control and " +
+                "one-tap photo/video capture."
+        else -> {
+            val pills = backOptions.joinToString("/") { it.pillLabel }
+            "Live viewfinder with lens pills ($pills) for the ${backOptions.size} lenses " +
+                "detected on this device, tap-to-focus, pinch-to-zoom, flash control and " +
+                "one-tap photo/video capture."
+        }
+    }
+}
+
 /** Formats a zoom ratio as a pill caption: `0.6x`, `1x`, `2.5x`, `3x`. */
 internal fun pillLabelFor(zoomRatio: Float): String {
     val rounded = zoomRatio.roundToInt()

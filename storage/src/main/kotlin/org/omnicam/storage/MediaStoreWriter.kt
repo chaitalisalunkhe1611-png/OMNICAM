@@ -229,7 +229,10 @@ internal fun displayNameFor(
     burstIndex: Int? = null,
     extension: String = "jpg",
 ): String {
-    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(epochMs))
+    // Millisecond-resolution stamp prevents filename collisions for rapid
+    // single captures that land in the same second (burst captures already
+    // disambiguate via [burstIndex]).
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(epochMs))
     val burstSuffix = burstIndex?.let { "_burst" + it.toString().padStart(2, '0') } ?: ""
     return "omnicam_IMG_$stamp$burstSuffix.$extension"
 }

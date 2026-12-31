@@ -85,6 +85,48 @@ object ProfileMath {
     fun distinctSortedFps(rangeUppers: List<Int>): List<Int> =
         rangeUppers.filter { it > 0 }.distinct().sorted()
 
+    /**
+     * Merges frame rates from every video source the profiler can read —
+     * AE target-FPS-range uppers, high-speed (constrained high-speed)
+     * ranges, and encoder-profile frame rates — into one distinct,
+     * ascending list. Any source may be empty (HALs differ widely); the
+     * union is what lets 60/120 fps modes surface on devices whose AE
+     * ranges alone would hide them. Pure and JVM-testable.
+     */
+    fun mergeVideoFps(
+        aeRangeUppers: List<Int>,
+        highSpeedRangeUppers: List<Int> = emptyList(),
+        encoderFrameRates: List<Int> = emptyList(),
+    ): List<Int> = distinctSortedFps(aeRangeUppers + highSpeedRangeUppers + encoderFrameRates)
+
+    /**
+     * Picks the largest video resolution from encoder output sizes
+     * (`MediaRecorder` / `EncoderProfiles` / `CamcorderProfile`), falling
+     * back to still-photo `YUV_420_888` sizes only when no encoder size
+     * exists. YUV sizes are 4:3 still buffers (e.g. `4080x3060`) and must
+     * never outrank a real encoder size (e.g. `3840x2160`) just because
+     * they have more pixels. Returns null when both lists are empty.
+     */
+    fun pickMaxVideoResolution(
+        encoderSizes: List<Pair<Int, Int>>,
+        fallbackSizes: List<Pair<Int, Int>>,
+    ): String? = largestResolution(encoderSizes.ifEmpty { fallbackSizes })
+
+    /**
+     * Honest media-performance-class label for the diagnostics UI.
+     * `Build.VERSION.MEDIA_PERFORMANCE_CLASS` only exists on API 35+;
+     * below that the value is definitionally unsupported, while on API 35+
+     * a `0` means the OEM declared no class (not "unreported").
+     */
+    fun mediaPerformanceClassLabel(apiLevel: Int, mediaPerformanceClass: Int): String = when {
+        mediaPerformanceClass > 0 -> "Class $mediaPerformanceClass"
+        apiLevel >= MEDIA_PERFORMANCE_CLASS_API_LEVEL -> "Not declared by OEM"
+        else -> "Not supported on this API level"
+    }
+
+    /** First API level exposing `MEDIA_PERFORMANCE_CLASS` (Android 15). */
+    const val MEDIA_PERFORMANCE_CLASS_API_LEVEL = 35
+
     /** Converts a HAL stall duration from nanoseconds to milliseconds, clamped to a sane range. */
     fun stallDurationMs(stallNs: Long): Int = when {
         stallNs <= 0L -> 0

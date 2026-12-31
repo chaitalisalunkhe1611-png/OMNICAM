@@ -203,11 +203,10 @@ private fun TierSummaryCard(profile: DeviceProfile, environment: DeviceEnvironme
             )
             DiagnosticInfoLine(
                 "Performance class",
-                if (profile.system.mediaPerformanceClass > 0) {
-                    "MPC ${profile.system.mediaPerformanceClass}"
-                } else {
-                    "Not reported on this API level"
-                },
+                ProfileMath.mediaPerformanceClassLabel(
+                    apiLevel = profile.system.apiLevel,
+                    mediaPerformanceClass = profile.system.mediaPerformanceClass,
+                ),
             )
             DiagnosticInfoLine("Storage write", formatStorage(profile.benchmarks.storageWriteMBps))
             DiagnosticInfoLine("MemoryLimiter kill seen", yesNoWord(profile.system.hadMemoryLimiterKill))
